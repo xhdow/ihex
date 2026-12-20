@@ -1,0 +1,13 @@
+build/
+cmake-build-*/
+.vs/
+.vscode/
+*.user
+*.o
+*.obj
+*.exe
+*.pdb
+*smoke*
+CMakeUserPresets.json
+tests/
+test/

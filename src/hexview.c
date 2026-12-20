@@ -1,0 +1,742 @@
+#define _FILE_OFFSET_BITS 64
+
+#include "hexview.h"
+
+#include <ctype.h>
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define hv_fseek _fseeki64
+#define hv_ftell _ftelli64
+#else
+#define hv_fseek fseeko
+#define hv_ftell ftello
+#endif
+
+#define HV_CACHE_SIZE (64u * 1024u)
+
+/* ------------------------------------------------------------------ 基础 */
+
+static char *dup_str(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p)
+        memcpy(p, s, n);
+    return p;
+}
+
+static int cache_fill(HexView *v, uint64_t off)
+{
+    uint64_t start = off & ~((uint64_t)HV_CACHE_SIZE - 1);
+    if (hv_fseek(v->fp, (int64_t)start, SEEK_SET) != 0)
+        return 0;
+    size_t n = fread(v->cache, 1, HV_CACHE_SIZE, v->fp);
+    v->cache_start = start;
+    v->cache_len = n;
+    return 1;
+}
+
+int hv_byte(HexView *v, uint64_t off, uint8_t *out)
+{
+    if (off >= v->file_size)
+        return 0;
+    if (off < v->cache_start || off >= v->cache_start + v->cache_len) {
+        if (!cache_fill(v, off))
+            return 0;
+        if (off < v->cache_start || off >= v->cache_start + v->cache_len)
+            return 0;
+    }
+    *out = v->cache[off - v->cache_start];
+    return 1;
+}
+
+/* ------------------------------------------------------------------ 生命周期 */
+
+int hv_open(HexView *v, const char *path, int step)
+{
+    memset(v, 0, sizeof(*v));
+
+    v->fp = fopen(path, "rb");
+    if (!v->fp)
+        return -1;
+
+    if (hv_fseek(v->fp, 0, SEEK_END) != 0) {
+        fclose(v->fp);
+        v->fp = NULL;
+        return -1;
+    }
+    int64_t sz = hv_ftell(v->fp);
+    if (sz < 0) {
+        fclose(v->fp);
+        v->fp = NULL;
+        return -1;
+    }
+    hv_fseek(v->fp, 0, SEEK_SET);
+
+    v->path = dup_str(path);
+    v->file_size = (uint64_t)sz;
+    v->cursor = 0;
+    v->view_start = 0;
+    v->step = step > 0 ? step : 1;
+    v->rows = 24;
+    v->cols = 80;
+    v->data_rows = 21;
+    v->signed_mode = 1;
+
+    v->cache = (uint8_t *)malloc(HV_CACHE_SIZE);
+    if (!v->path || !v->cache) {
+        hv_close(v);
+        return -1;
+    }
+    v->cache_start = 0;
+    v->cache_len = 0;
+    return 0;
+}
+
+void hv_close(HexView *v)
+{
+    if (v->fp) {
+        fclose(v->fp);
+        v->fp = NULL;
+    }
+    free(v->path);
+    v->path = NULL;
+    free(v->cache);
+    v->cache = NULL;
+    v->cache_len = 0;
+    free(v->marks);
+    v->marks = NULL;
+    v->nmarks = 0;
+    v->marks_cap = 0;
+}
+
+/* ------------------------------------------------------------------ mark / 搜索 */
+
+int hv_mark(HexView *v, uint64_t len)
+{
+    if (v->file_size == 0 || v->cursor >= v->file_size)
+        return -1;
+    uint64_t remain = v->file_size - v->cursor;
+    if (len == 0)
+        return -1;
+    if (len > remain)
+        len = remain;
+
+    if (v->nmarks == v->marks_cap) {
+        int cap = v->marks_cap ? v->marks_cap * 2 : 8;
+        Mark *p = (Mark *)realloc(v->marks, (size_t)cap * sizeof(Mark));
+        if (!p)
+            return -1;
+        v->marks = p;
+        v->marks_cap = cap;
+    }
+    v->marks[v->nmarks].start = v->cursor;
+    v->marks[v->nmarks].len = len;
+    v->nmarks++;
+    return v->nmarks;
+}
+
+int hv_unmark(HexView *v)
+{
+    int removed = 0;
+    for (int i = 0; i < v->nmarks;) {
+        uint64_t s = v->marks[i].start;
+        uint64_t e = s + v->marks[i].len; /* 半开区间 [s, e) */
+        if (v->cursor >= s && v->cursor < e) {
+            v->marks[i] = v->marks[v->nmarks - 1];
+            v->nmarks--;
+            removed++;
+        } else {
+            i++;
+        }
+    }
+    return removed;
+}
+
+int hv_mark_at(const HexView *v, uint64_t off)
+{
+    for (int i = 0; i < v->nmarks; i++) {
+        uint64_t s = v->marks[i].start;
+        if (off >= s && off < s + v->marks[i].len)
+            return 1;
+    }
+    return 0;
+}
+
+int hv_next_mark(const HexView *v, int forward, uint64_t *out)
+{
+    int found = -1;
+    for (int i = 0; i < v->nmarks; i++) {
+        uint64_t s = v->marks[i].start;
+        if (forward) {
+            if (s > v->cursor && (found < 0 || s < v->marks[found].start))
+                found = i;
+        } else {
+            if (s < v->cursor && (found < 0 || s > v->marks[found].start))
+                found = i;
+        }
+    }
+    if (found < 0)
+        return 0;
+    *out = v->marks[found].start;
+    return 1;
+}
+
+/* 逐字节比较（nocase 时不区分大小写） */
+static int match_at(HexView *v, const uint8_t *pat, size_t plen, uint64_t off,
+                    int nocase)
+{
+    for (size_t k = 0; k < plen; k++) {
+        uint8_t b = 0;
+        if (!hv_byte(v, off + (uint64_t)k, &b))
+            return 0;
+        if (b == pat[k])
+            continue;
+        if (!nocase)
+            return 0;
+        if (tolower((unsigned char)b) != tolower((unsigned char)pat[k]))
+            return 0;
+    }
+    return 1;
+}
+
+/* 规整搜索区间，返回可匹配的起始范围；不可匹配返回 0 */
+static int find_range(HexView *v, uint64_t *start, uint64_t *end, size_t plen)
+{
+    if (plen == 0)
+        return 0;
+    if (*end > v->file_size)
+        *end = v->file_size;
+    if (*start >= *end || (uint64_t)plen > *end - *start)
+        return 0;
+    return 1;
+}
+
+int hv_find(HexView *v, const uint8_t *pat, size_t plen, uint64_t start,
+            uint64_t end, int nocase, uint64_t *out)
+{
+    if (!find_range(v, &start, &end, plen))
+        return 0;
+
+    uint64_t last = end - (uint64_t)plen;
+    for (uint64_t off = start; off <= last; off++) {
+        if (match_at(v, pat, plen, off, nocase)) {
+            *out = off;
+            return 1;
+        }
+        if (off == UINT64_MAX)
+            break;
+    }
+    return 0;
+}
+
+int hv_find_last(HexView *v, const uint8_t *pat, size_t plen, uint64_t start,
+                 uint64_t end, int nocase, uint64_t *out)
+{
+    if (!find_range(v, &start, &end, plen))
+        return 0;
+
+    uint64_t off = end - (uint64_t)plen;
+    for (;;) {
+        if (match_at(v, pat, plen, off, nocase)) {
+            *out = off;
+            return 1;
+        }
+        if (off == start)
+            break;
+        off--;
+    }
+    return 0;
+}
+
+int hv_read_int(HexView *v, int nbytes, int is_signed, int64_t *out)
+{
+    if (nbytes < 1 || nbytes > 4)
+        return 0;
+    if (v->cursor >= v->file_size ||
+        v->file_size - v->cursor < (uint64_t)nbytes)
+        return 0;
+
+    uint64_t u = 0;
+    for (int i = 0; i < nbytes; i++) {
+        uint8_t b = 0;
+        hv_byte(v, v->cursor + (uint64_t)i, &b);
+        int shift = v->big_endian ? 8 * (nbytes - 1 - i) : 8 * i;
+        u |= (uint64_t)b << shift;
+    }
+
+    if (!is_signed) {
+        *out = (int64_t)u;
+        return 1;
+    }
+    if (nbytes == 1)
+        *out = (int8_t)u;
+    else if (nbytes == 2)
+        *out = (int16_t)u;
+    else
+        *out = (int32_t)u;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ 视口/光标 */
+
+void hv_resize(HexView *v, int rows, int cols)
+{
+    v->rows = rows > 0 ? rows : 1;
+    v->cols = cols > 0 ? cols : 1;
+    int dr = v->rows - 3;
+    v->data_rows = dr > 0 ? dr : 0;
+    hv_ensure_visible(v);
+}
+
+static void clamp_cursor(HexView *v)
+{
+    if (v->file_size == 0) {
+        v->cursor = 0;
+        return;
+    }
+    if (v->cursor > v->file_size - 1)
+        v->cursor = v->file_size - 1;
+}
+
+static void move_cursor(HexView *v, int64_t delta)
+{
+    if (v->file_size == 0) {
+        v->cursor = 0;
+        return;
+    }
+    clamp_cursor(v);
+    uint64_t max = v->file_size - 1;
+    if (delta < 0) {
+        uint64_t d = (uint64_t)(-delta);
+        v->cursor = (d > v->cursor) ? 0 : v->cursor - d;
+    } else {
+        uint64_t d = (uint64_t)delta;
+        v->cursor = (d > max - v->cursor) ? max : v->cursor + d;
+    }
+}
+
+void hv_ensure_visible(HexView *v)
+{
+    clamp_cursor(v);
+    if (v->data_rows <= 0) {
+        v->view_start = v->cursor & ~((uint64_t)HV_BYTES_PER_LINE - 1);
+        return;
+    }
+    uint64_t line = v->cursor / HV_BYTES_PER_LINE;
+    uint64_t first = v->view_start / HV_BYTES_PER_LINE;
+    if (line < first)
+        first = line;
+    else if (line >= first + (uint64_t)v->data_rows)
+        first = line - (uint64_t)(v->data_rows - 1);
+    v->view_start = first * HV_BYTES_PER_LINE;
+}
+
+void hv_move_cursor(HexView *v, int64_t delta)
+{
+    move_cursor(v, delta);
+    hv_ensure_visible(v);
+}
+
+void hv_move_lines(HexView *v, int dir)
+{
+    int64_t lines = (int64_t)dir * (int64_t)v->step;
+    move_cursor(v, lines * HV_BYTES_PER_LINE);
+    hv_ensure_visible(v);
+}
+
+void hv_page(HexView *v, int dir)
+{
+    if (v->data_rows <= 0 || v->file_size == 0)
+        return;
+
+    uint64_t cur_line = v->view_start / HV_BYTES_PER_LINE;
+    uint64_t new_line;
+    if (dir > 0) {
+        uint64_t last_line = (v->file_size - 1) / HV_BYTES_PER_LINE;
+        uint64_t max_start = (last_line >= (uint64_t)v->data_rows)
+                                 ? last_line - (uint64_t)(v->data_rows - 1)
+                                 : 0;
+        if (cur_line >= max_start) {
+            /* 已经显示到文件末尾，只能把光标放到最后 */
+            move_cursor(v, (int64_t)v->file_size);
+            hv_ensure_visible(v);
+            return;
+        }
+        new_line = cur_line + (uint64_t)v->data_rows;
+        if (new_line > max_start)
+            new_line = max_start;
+    } else {
+        new_line = (cur_line >= (uint64_t)v->data_rows)
+                       ? cur_line - (uint64_t)v->data_rows
+                       : 0;
+    }
+
+    if (new_line == cur_line) {
+        /* 已到头/尾：光标直接跳到文件末尾（或开头） */
+        move_cursor(v, dir > 0 ? (int64_t)v->file_size : -(int64_t)v->file_size);
+    } else {
+        int64_t dl = (int64_t)new_line - (int64_t)cur_line;
+        move_cursor(v, dl * HV_BYTES_PER_LINE);
+        v->view_start = new_line * HV_BYTES_PER_LINE;
+    }
+    hv_ensure_visible(v);
+}
+
+void hv_goto(HexView *v, uint64_t offset)
+{
+    v->cursor = offset;
+    clamp_cursor(v);
+
+    if (v->data_rows > 0) {
+        uint64_t line = v->cursor / HV_BYTES_PER_LINE;
+        uint64_t half = (uint64_t)v->data_rows / 2;
+        uint64_t start_line = (line > half) ? (line - half) : 0;
+        v->view_start = start_line * HV_BYTES_PER_LINE;
+    }
+    hv_ensure_visible(v);
+}
+
+void hv_line_home(HexView *v)
+{
+    v->cursor &= ~((uint64_t)HV_BYTES_PER_LINE - 1);
+    hv_ensure_visible(v);
+}
+
+void hv_line_end(HexView *v)
+{
+    if (v->file_size == 0) {
+        v->cursor = 0;
+        return;
+    }
+    uint64_t line_end = (v->cursor & ~((uint64_t)HV_BYTES_PER_LINE - 1)) +
+                        (HV_BYTES_PER_LINE - 1);
+    v->cursor = (line_end < v->file_size - 1) ? line_end : v->file_size - 1;
+    hv_ensure_visible(v);
+}
+
+/* ------------------------------------------------------------------ 渲染 */
+
+/* ------------------------------------------------------------------ UTF-8 / 显示宽度 */
+
+/* 跳过一个 ANSI 转义序列（p[0] 必为 ESC），返回其字节长度 */
+static size_t esc_len(const char *p, size_t n)
+{
+    size_t i = 1;
+    if (i < n && p[i] == '[') { /* CSI: ESC [ ... 结束字节(@-~) */
+        i++;
+        while (i < n) {
+            unsigned char d = (unsigned char)p[i];
+            i++;
+            if (d >= 0x40 && d <= 0x7E)
+                break;
+        }
+    } else if (i < n) { /* ESC + 可选中间字节 + 结束字节 */
+        i++;
+        while (i < n) {
+            unsigned char d = (unsigned char)p[i];
+            if (d >= 0x20 && d <= 0x2F)
+                i++;
+            else
+                break;
+        }
+    }
+    return i;
+}
+
+/* 从 p 处解码一个 UTF-8 字符，返回消耗的字节数；非法序列按 1 字节 / U+FFFD 处理 */
+static int utf8_step(const char *p, size_t n, uint32_t *cp)
+{
+    if (n == 0)
+        return 0;
+    unsigned char c = (unsigned char)p[0];
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+
+    int need;
+    uint32_t v;
+    uint32_t minv;
+    if ((c & 0xE0) == 0xC0) {
+        need = 1;
+        v = c & 0x1Fu;
+        minv = 0x80u;
+    } else if ((c & 0xF0) == 0xE0) {
+        need = 2;
+        v = c & 0x0Fu;
+        minv = 0x800u;
+    } else if ((c & 0xF8) == 0xF0) {
+        need = 3;
+        v = c & 0x07u;
+        minv = 0x10000u;
+    } else {
+        *cp = 0xFFFDu;
+        return 1;
+    }
+    if (n < (size_t)need + 1) {
+        *cp = 0xFFFDu;
+        return 1;
+    }
+    for (int i = 1; i <= need; i++) {
+        unsigned char d = (unsigned char)p[i];
+        if ((d & 0xC0) != 0x80) {
+            *cp = 0xFFFDu;
+            return 1;
+        }
+        v = (v << 6) | (uint32_t)(d & 0x3F);
+    }
+    if (v < minv || v > 0x10FFFFu || (v >= 0xD800u && v <= 0xDFFFu)) {
+        *cp = 0xFFFDu;
+        return 1;
+    }
+    *cp = v;
+    return need + 1;
+}
+
+/* 码点的终端显示宽度：CJK / 全角 / Emoji 等按 2 列，其余按 1 列 */
+static int cp_width(uint32_t cp)
+{
+    if (cp == 0)
+        return 0;
+    if (cp < 0x1100u)
+        return 1;
+    if ((cp >= 0x1100u && cp <= 0x115Fu) ||   /* Hangul Jamo */
+        (cp >= 0x2E80u && cp <= 0x303Eu) ||   /* CJK 部首、标点 */
+        (cp >= 0x3041u && cp <= 0x33FFu) ||   /* 假名、注音、兼容 */
+        (cp >= 0x3400u && cp <= 0x4DBFu) ||   /* CJK 扩展 A */
+        (cp >= 0x4E00u && cp <= 0x9FFFu) ||   /* CJK 统一表意 */
+        (cp >= 0xA000u && cp <= 0xA4CFu) ||   /* 彝文 */
+        (cp >= 0xAC00u && cp <= 0xD7A3u) ||   /* Hangul 音节 */
+        (cp >= 0xF900u && cp <= 0xFAFFu) ||   /* CJK 兼容表意 */
+        (cp >= 0xFE10u && cp <= 0xFE19u) ||
+        (cp >= 0xFE30u && cp <= 0xFE6Fu) ||
+        (cp >= 0xFF00u && cp <= 0xFF60u) ||   /* 全角形式 */
+        (cp >= 0xFFE0u && cp <= 0xFFE6u) ||
+        (cp >= 0x1F300u && cp <= 0x1F64Fu) || /* Emoji */
+        (cp >= 0x1F900u && cp <= 0x1F9FFu) ||
+        (cp >= 0x20000u && cp <= 0x3FFFDu))   /* CJK 扩展 B+ */
+        return 2;
+    return 1;
+}
+
+int hv_str_width(const char *s)
+{
+    if (!s)
+        return 0;
+    size_t n = strlen(s);
+    size_t i = 0;
+    int w = 0;
+    while (i < n) {
+        if (s[i] == '\x1b') {
+            i += esc_len(s + i, n - i);
+            continue;
+        }
+        uint32_t cp = 0;
+        int k = utf8_step(s + i, n - i, &cp);
+        w += cp_width(cp);
+        i += (size_t)k;
+    }
+    return w;
+}
+
+/* 把 sb 中从 mark 开始的一行按“显示宽度”裁剪到 cols 列，避免终端折行：
+ * ANSI 转义宽度按 0，CJK 按 2 列，且不会截断在字符或转义序列中间。 */
+static void truncate_row(SB *sb, size_t mark, int cols)
+{
+    if (cols <= 0)
+        return;
+
+    size_t i = mark;
+    int visible = 0;
+    while (i < sb->len) {
+        if (sb->data[i] == '\x1b') {
+            i += esc_len(sb->data + i, sb->len - i);
+            continue;
+        }
+        uint32_t cp = 0;
+        int k = utf8_step(sb->data + i, sb->len - i, &cp);
+        int w = cp_width(cp);
+        if (visible + w > cols) {
+            sb->len = i;
+            sb->data[sb->len] = '\0';
+            return;
+        }
+        visible += w;
+        i += (size_t)k;
+    }
+}
+
+static const char *file_base(const char *path)
+{
+    const char *base = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    }
+    return base;
+}
+
+static void render_header(HexView *v, SB *sb)
+{
+    sb_printf(sb, " ihex  %s  size=%" PRIu64 "  view=0x%08" PRIX64 "  step=%d",
+              file_base(v->path), v->file_size, v->view_start, v->step);
+}
+
+/* 切换属性：0=无, 1=光标反显, 2=mark 背景（总是先关闭旧属性） */
+static void attr_out(SB *sb, int *cur, int want)
+{
+    if (*cur == want)
+        return;
+    if (*cur == 1)
+        sb_puts(sb, "\x1b[27m");
+    else if (*cur == 2)
+        sb_puts(sb, "\x1b[49m");
+    *cur = 0;
+
+    if (want == 1)
+        sb_puts(sb, "\x1b[7m");
+    else if (want == 2)
+        sb_puts(sb, "\x1b[42m");
+    *cur = want;
+}
+
+static void render_data_line(HexView *v, SB *sb, uint64_t off)
+{
+    sb_printf(sb, "%08" PRIX64 "  ", off);
+
+    int attr = 0;
+    for (int i = 0; i < HV_BYTES_PER_LINE; i++) {
+        uint64_t o = off + (uint64_t)i;
+        uint8_t b = 0;
+        int has = (o < v->file_size) && hv_byte(v, o, &b);
+        int is_cur = has && (o == v->cursor);
+        int in_mark = has && hv_mark_at(v, o);
+
+        attr_out(sb, &attr, is_cur ? 1 : (in_mark ? 2 : 0));
+        if (has)
+            sb_printf(sb, "%02X ", b);
+        else
+            sb_puts(sb, "   ");
+        if (i == HV_BYTES_PER_LINE / 2 - 1)
+            sb_putc(sb, ' ');
+    }
+    attr_out(sb, &attr, 0);
+
+    sb_puts(sb, " |");
+    for (int i = 0; i < HV_BYTES_PER_LINE; i++) {
+        uint64_t o = off + (uint64_t)i;
+        uint8_t b = 0;
+        int has = (o < v->file_size) && hv_byte(v, o, &b);
+        int is_cur = has && (o == v->cursor);
+        int in_mark = has && hv_mark_at(v, o);
+        char c = (has && b >= 0x20 && b < 0x7e) ? (char)b : '.';
+
+        attr_out(sb, &attr, is_cur ? 1 : (in_mark ? 2 : 0));
+        sb_putc(sb, c);
+    }
+    attr_out(sb, &attr, 0);
+    sb_putc(sb, '|');
+}
+
+static void render_cmd_line(HexView *v, SB *sb, int cmd_mode,
+                            const char *cmd, const char *msg)
+{
+    if (cmd_mode) {
+        sb_putc(sb, ':');
+        sb_puts(sb, cmd ? cmd : "");
+        return;
+    }
+    if (msg && msg[0]) {
+        sb_puts(sb, msg);
+        return;
+    }
+    sb_printf(sb, " :command   up/down:+-%d   lr:byte   s:sign e:endian   "
+                  "/:search n:next   q:quit",
+              v->step);
+}
+
+static void render_status(HexView *v, SB *sb, int cmd_mode)
+{
+    if (v->file_size == 0) {
+        sb_puts(sb, " (empty file)");
+        return;
+    }
+    if (v->cursor >= v->file_size) {
+        sb_puts(sb, " (no data)");
+        return;
+    }
+
+    /* 光标处的 int16 / int32：signed_mode 决定显示有符号还是无符号，
+     * big_endian 决定按哪种字节序解读 */
+    char s16[24] = "i16=--";
+    char s32[32] = "i32=--";
+    int64_t val = 0;
+    if (hv_read_int(v, 2, 0, &val)) {
+        if (v->signed_mode)
+            snprintf(s16, sizeof(s16), "i16=%" PRId16, (int16_t)val);
+        else
+            snprintf(s16, sizeof(s16), "u16=%" PRIu16, (uint16_t)val);
+    }
+    if (hv_read_int(v, 4, 0, &val)) {
+        if (v->signed_mode)
+            snprintf(s32, sizeof(s32), "i32=%" PRId32, (int32_t)val);
+        else
+            snprintf(s32, sizeof(s32), "u32=%" PRIu32, (uint32_t)val);
+    }
+
+    uint8_t cur = 0;
+    hv_byte(v, v->cursor, &cur);
+    char c = (cur >= 0x20 && cur < 0x7e) ? (char)cur : '.';
+
+    /* v 的值，以及光标相对 v 的差值（正数表示光标在 v 之后） */
+    int64_t d = (int64_t)v->cursor - v->v_reg;
+
+    /* 模式放在行首：显示宽度不足被截断时优先保留模式信息 */
+    sb_printf(sb, "[%s] 0x%08" PRIX64 "  %3u '%c'  %s %s  v=%" PRId64
+                  " d=%+" PRId64 "  [%s][%s]",
+              cmd_mode ? "COMMAND" : "NORMAL", v->cursor, (unsigned)cur, c,
+              s16, s32, v->v_reg, d, v->big_endian ? "BE" : "LE",
+              v->signed_mode ? "s" : "u");
+}
+
+void hv_render(HexView *v, SB *sb, int cmd_mode, const char *cmd, const char *msg)
+{
+    int rows = v->rows;
+    int cols = v->cols;
+    int dr = v->data_rows;
+    if (dr > rows - 1)
+        dr = rows - 1;
+    if (dr < 0)
+        dr = 0;
+
+    sb_puts(sb, "\x1b[H"); /* 光标回到左上角 */
+
+    for (int r = 0; r < rows; r++) {
+        size_t mark = sb->len;
+
+        if (r == 0) {
+            render_header(v, sb);
+        } else if (r >= 1 && r <= dr) {
+            uint64_t off = v->view_start + (uint64_t)(r - 1) * HV_BYTES_PER_LINE;
+            if (v->file_size == 0) {
+                if (r == 1)
+                    sb_puts(sb, " (empty file)");
+            } else if (off < v->file_size) {
+                render_data_line(v, sb, off);
+            }
+        } else if (r == rows - 2 && r > dr) {
+            render_cmd_line(v, sb, cmd_mode, cmd, msg);
+        } else if (r == rows - 1 && r > dr) {
+            render_status(v, sb, cmd_mode);
+        }
+
+        truncate_row(sb, mark, cols);
+        sb_puts(sb, "\x1b[K");
+        if (r != rows - 1)
+            sb_puts(sb, "\r\n");
+    }
+}
