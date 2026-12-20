@@ -29,6 +29,8 @@
 
 依赖：C11 编译器、CMake ≥ 3.16。
 
+在 Alpine 上编译时，你需要额外安装 `musl-dev`。
+
 ```sh
 git clone https://github.com/xhdow/ihex.git
 cd ihex

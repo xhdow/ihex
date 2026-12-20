@@ -33,6 +33,8 @@ export them to a file.
 
 Requirements: C11 compiler, CMake ≥ 3.16.
 
+On Alpine, you need to install `musl-dev` additionly.
+
 ```sh
 git clone https://github.com/xhdow/ihex.git
 cd ihex
