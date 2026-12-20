@@ -30,7 +30,7 @@
 依赖：C11 编译器、CMake ≥ 3.16。
 
 ```sh
-git clone <repository-url>
+git clone https://github.com/xhdow/ihex.git
 cd ihex
 cmake -S . -B build
 cmake --build build

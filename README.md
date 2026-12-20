@@ -10,7 +10,7 @@ files open instantly. On top of that it adds vi-style navigation and a command l
 offset, search for bytes or strings, interpret the bytes under the cursor as integers, mark regions and
 export them to a file.
 
-![screenshot.png](screenshot.png)
+![screenshot.png](./screenshot.png)
 
 ## Features
 
@@ -34,7 +34,7 @@ export them to a file.
 Requirements: C11 compiler, CMake ≥ 3.16.
 
 ```sh
-git clone <repository-url>
+git clone https://github.com/xhdow/ihex.git
 cd ihex
 cmake -S . -B build
 cmake --build build
