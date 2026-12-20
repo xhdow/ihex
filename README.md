@@ -18,7 +18,7 @@ export them to a file.
 - **Classic hex + ASCII view** with reverse-video cursor and green background for marked regions.
 - **Vi-style command line** at the bottom-left (`:` to enter, `Esc` to cancel).
 - **Flexible jumps** — absolute, relative, end-of-file, marks, register, or the integer stored at the cursor.
-- **Search** — ASCII strings (case-insensitive) or raw hex bytes, with wrap-around and `n` / `Alt+n` repeat.
+- **Search** — ASCII strings (case-insensitive) or raw hex bytes; stops at end of file / start of file with a notice, and `n` / `Alt+n` repeat.
 - **Value parsing** — status bar shows the byte, `int16`/`int32` (signed or unsigned) under the cursor,
   with switchable big/little endian.
 - **Register `v`** — store a value once, reference it later as `&v` in several commands; the status bar keeps
@@ -132,8 +132,8 @@ The numeric arguments of `save`, `mark` and `utf8` also accept `&v`, e.g. `save 
 | `:/abc` | Search for an ASCII string, **case-insensitive** |
 | `n` / `Alt+n` | Repeat the last search forward / backward |
 
-Every search starts at the cursor and wraps around to the other end when there is no match.
-The last pattern is remembered and reused by `n`.
+Searches do not wrap: a forward search stops at the end of file and a backward search at the start of file,
+reporting that it stopped. The last pattern is remembered and reused by `n`.
 
 ## Status bar
 

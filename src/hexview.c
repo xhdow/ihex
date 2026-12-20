@@ -15,8 +15,6 @@
 #define hv_ftell ftello
 #endif
 
-#define HV_CACHE_SIZE (64u * 1024u)
-
 /* ------------------------------------------------------------------ 基础 */
 
 static char *dup_str(const char *s)
@@ -185,9 +183,22 @@ int hv_next_mark(const HexView *v, int forward, uint64_t *out)
     return 1;
 }
 
-/* 逐字节比较（nocase 时不区分大小写） */
+/* nocase 比较用的小写映射表（惰性初始化一次，替代逐字节调用 tolower()） */
+static const uint8_t *lower_table(void)
+{
+    static uint8_t tab[256];
+    static int ready = 0;
+    if (!ready) {
+        for (int i = 0; i < 256; i++)
+            tab[i] = (uint8_t)tolower((unsigned char)i);
+        ready = 1;
+    }
+    return tab;
+}
+
+/* 逐字节比较（缓存未覆盖时的兜底路径；low = NULL 表示区分大小写） */
 static int match_at(HexView *v, const uint8_t *pat, size_t plen, uint64_t off,
-                    int nocase)
+                    const uint8_t *low)
 {
     for (size_t k = 0; k < plen; k++) {
         uint8_t b = 0;
@@ -195,12 +206,125 @@ static int match_at(HexView *v, const uint8_t *pat, size_t plen, uint64_t off,
             return 0;
         if (b == pat[k])
             continue;
-        if (!nocase)
-            return 0;
-        if (tolower((unsigned char)b) != tolower((unsigned char)pat[k]))
+        if (!low || low[b] != low[pat[k]])
             return 0;
     }
     return 1;
+}
+
+/* 缓冲区内比较：模式完整落在 h[0..plen) 内（low = NULL 表示区分大小写） */
+static int match_buf(const uint8_t *h, const uint8_t *pat, size_t plen,
+                     const uint8_t *low)
+{
+    if (!low)
+        return memcmp(h, pat, plen) == 0;
+    for (size_t k = 0; k < plen; k++)
+        if (low[h[k]] != low[pat[k]])
+            return 0;
+    return 1;
+}
+
+/* 在 buf 中查找首个匹配：count 为候选起始位置个数（保证每个候选的
+ * 完整模式都落在 buf 内），找到返回 1 并输出其下标 */
+static int find_in_buf(const uint8_t *buf, size_t count, const uint8_t *pat,
+                       size_t plen, const uint8_t *low, size_t *hit)
+{
+    if (count == 0)
+        return 0;
+
+    if (plen == 1) {
+        if (!low) {
+            const uint8_t *p = (const uint8_t *)memchr(buf, pat[0], count);
+            if (!p)
+                return 0;
+            *hit = (size_t)(p - buf);
+            return 1;
+        }
+        uint8_t want = low[pat[0]];
+        for (size_t i = 0; i < count; i++) {
+            if (low[buf[i]] == want) {
+                *hit = i;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (!low) {
+        /* 首字节 memchr 过滤 + memcmp 确认：跳过绝大多数候选位置 */
+        uint8_t first = pat[0];
+        for (size_t i = 0; i < count;) {
+            const uint8_t *p =
+                (const uint8_t *)memchr(buf + i, first, count - i);
+            if (!p)
+                return 0;
+            i = (size_t)(p - buf);
+            if (memcmp(buf + i, pat, plen) == 0) {
+                *hit = i;
+                return 1;
+            }
+            i++;
+        }
+        return 0;
+    }
+
+    /* nocase：首字节查表过滤 + 逐字节查表确认 */
+    uint8_t want = low[pat[0]];
+    for (size_t i = 0; i < count; i++) {
+        if (low[buf[i]] != want)
+            continue;
+        size_t k = 1;
+        while (k < plen && low[buf[i + k]] == low[pat[k]])
+            k++;
+        if (k == plen) {
+            *hit = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 扫描专用读取：把 [off, off + HV_CACHE_SIZE) 读入缓存。
+ * 不对齐到块边界，保证候选模式完整落在缓存内；返回 0 表示读失败 */
+static int cache_fill_scan(HexView *v, uint64_t off)
+{
+    if (hv_fseek(v->fp, (int64_t)off, SEEK_SET) != 0)
+        return 0;
+    size_t n = fread(v->cache, 1, HV_CACHE_SIZE, v->fp);
+    v->cache_start = off;
+    v->cache_len = n;
+    return n > 0;
+}
+
+/* 逐字节兜底路径（模式超过扫描缓冲时使用） */
+static int find_bytewise(HexView *v, const uint8_t *pat, size_t plen,
+                         uint64_t start, uint64_t last, const uint8_t *low,
+                         uint64_t *out)
+{
+    for (uint64_t off = start; off <= last; off++) {
+        if (match_at(v, pat, plen, off, low)) {
+            *out = off;
+            return 1;
+        }
+        if (off == UINT64_MAX)
+            break;
+    }
+    return 0;
+}
+
+static int find_bytewise_last(HexView *v, const uint8_t *pat, size_t plen,
+                              uint64_t start, uint64_t last, const uint8_t *low,
+                              uint64_t *out)
+{
+    for (uint64_t off = last;; off--) {
+        if (match_at(v, pat, plen, off, low)) {
+            *out = off;
+            return 1;
+        }
+        if (off == start)
+            break;
+    }
+    return 0;
 }
 
 /* 规整搜索区间，返回可匹配的起始范围；不可匹配返回 0 */
@@ -221,14 +345,37 @@ int hv_find(HexView *v, const uint8_t *pat, size_t plen, uint64_t start,
     if (!find_range(v, &start, &end, plen))
         return 0;
 
+    const uint8_t *low = nocase ? lower_table() : NULL;
     uint64_t last = end - (uint64_t)plen;
-    for (uint64_t off = start; off <= last; off++) {
-        if (match_at(v, pat, plen, off, nocase)) {
-            *out = off;
+
+    if ((uint64_t)plen > (uint64_t)HV_CACHE_SIZE)
+        return find_bytewise(v, pat, plen, start, last, low, out);
+
+    /* 块扫描：每次读入一段文件，在缓存内用指针 + memchr 直接匹配，
+     * 不再逐字节走 hv_byte（大文件搜索的主要瓶颈） */
+    while (start <= last) {
+        if (!cache_fill_scan(v, start))
+            return 0;
+        uint64_t block_end = v->cache_start + v->cache_len;
+        if (block_end - start < (uint64_t)plen)
+            return 0; /* 读到的数据不足一个模式（I/O 错误） */
+
+        /* 只扫描完整落在本块内的候选，跨界部分由下一轮读取后覆盖 */
+        uint64_t stop = block_end - (uint64_t)plen;
+        if (stop > last)
+            stop = last;
+
+        const uint8_t *buf = v->cache + (start - v->cache_start);
+        size_t count = (size_t)(stop - start) + 1;
+        size_t idx;
+        if (find_in_buf(buf, count, pat, plen, low, &idx)) {
+            *out = start + (uint64_t)idx;
             return 1;
         }
-        if (off == UINT64_MAX)
+
+        if (stop == UINT64_MAX)
             break;
+        start = stop + 1;
     }
     return 0;
 }
@@ -239,15 +386,44 @@ int hv_find_last(HexView *v, const uint8_t *pat, size_t plen, uint64_t start,
     if (!find_range(v, &start, &end, plen))
         return 0;
 
-    uint64_t off = end - (uint64_t)plen;
-    for (;;) {
-        if (match_at(v, pat, plen, off, nocase)) {
-            *out = off;
-            return 1;
+    const uint8_t *low = nocase ? lower_table() : NULL;
+    uint64_t last = end - (uint64_t)plen;
+
+    if ((uint64_t)plen > (uint64_t)HV_CACHE_SIZE)
+        return find_bytewise_last(v, pat, plen, start, last, low, out);
+
+    /* 反向块扫描：自后向前分块读取，块内倒序逐候选匹配 */
+    uint64_t hi = last;
+    while (hi >= start) {
+        /* 读取 [bs, bs + HV_CACHE_SIZE)：bs 的选取保证 hi 处的完整
+         * 模式（[hi, hi+plen)）落在缓存内 */
+        uint64_t bs = (hi + (uint64_t)plen >= (uint64_t)HV_CACHE_SIZE)
+                          ? hi + (uint64_t)plen - (uint64_t)HV_CACHE_SIZE
+                          : 0;
+        if (!cache_fill_scan(v, bs))
+            return 0;
+        uint64_t block_end = v->cache_start + v->cache_len;
+        if (block_end - v->cache_start < (uint64_t)plen)
+            return 0;
+        uint64_t hi_in = block_end - (uint64_t)plen; /* 缓存内最大候选 */
+        uint64_t lo = (v->cache_start > start) ? v->cache_start : start;
+        uint64_t from = (hi < hi_in) ? hi : hi_in;
+
+        if (lo <= from) {
+            const uint8_t *buf = v->cache;
+            for (uint64_t c = from;; c--) {
+                if (match_buf(buf + (c - v->cache_start), pat, plen, low)) {
+                    *out = c;
+                    return 1;
+                }
+                if (c == lo)
+                    break;
+            }
         }
-        if (off == start)
+
+        if (lo <= start)
             break;
-        off--;
+        hi = lo - 1;
     }
     return 0;
 }

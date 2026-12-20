@@ -55,8 +55,9 @@ static void usage(FILE *f)
           "                     &i1 &i2 &u1 &u2 &i4 &u4\n"
           "                                jump to the integer stored at the\n"
           "                                cursor (current byte order)\n"
-          "  /<pattern>       search forward (ASCII is case-insensitive),\n"
-          "                   wrap around if not found;\n"
+          "  /<pattern>       search forward from the cursor (ASCII is\n"
+          "                   case-insensitive); stops at end of file\n"
+          "                   (or Alt+N: start of file) and reports it;\n"
           "                   0xFF8899 searches hex bytes, /abc searches an\n"
           "                   ASCII string\n"
           "  save <length>    save bytes from cursor to offset_<length>.ihex\n"
@@ -394,10 +395,12 @@ static int parse_size(const char *s, uint64_t *out)
 /* ------------------------------------------------------------------ 指令 */
 
 /* 执行一次搜索：记录模式供 n / alt+n 复用；
- * nocase=1 时不区分大小写（ASCII 模式）；backward=1 时找上一个匹配。
- * 无论方向，找不到都回绕到另一端继续找。 */
+ * nocase=1 时不区分大小写（ASCII 模式）；backward=1 时找上一个匹配；
+ * include_cursor=1 时正向搜索包含光标所在位置（首次 / 搜索用）。
+ * 不回绕：向前搜到文件末尾、向后搜到文件头即停止并提示。 */
 static void run_search(HexView *v, const uint8_t *pat, size_t plen, int nocase,
-                       int hex, int backward, char *msg, size_t msgsz)
+                       int hex, int backward, int include_cursor, char *msg,
+                       size_t msgsz)
 {
     if (plen == 0) {
         snprintf(msg, msgsz, "search: empty pattern");
@@ -420,22 +423,29 @@ static void run_search(HexView *v, const uint8_t *pat, size_t plen, int nocase,
     uint64_t found = 0;
     int hit = 0;
     if (!backward) {
-        uint64_t from = v->cursor + 1;
-        if (from < v->file_size &&
-            hv_find(v, pat, plen, from, v->file_size, nocase, &found))
-            hit = 1;
-        else if (hv_find(v, pat, plen, 0, v->file_size, nocase, &found))
-            hit = 1; /* 回绕：从文件头重新搜索 */
+        /* 重复搜索（n）从光标后一个字节开始，避免原地打转；
+         * 首次搜索包含光标，光标处的匹配也能立刻命中 */
+        uint64_t from = include_cursor ? v->cursor : v->cursor + 1;
+        if (from < v->file_size)
+            hit = hv_find(v, pat, plen, from, v->file_size, nocase, &found);
+        /* 不回绕：搜到文件末尾就停下并提醒 */
     } else {
-        if (hv_find_last(v, pat, plen, 0, v->cursor, nocase, &found))
-            hit = 1;
-        else if (hv_find_last(v, pat, plen, 0, v->file_size, nocase, &found))
-            hit = 1; /* 回绕：从文件尾反向搜索 */
+        if (v->cursor > 0)
+            hit = hv_find_last(v, pat, plen, 0, v->cursor, nocase, &found);
+        /* 不回绕：搜到文件头就停下并提醒 */
     }
 
     if (!hit) {
-        snprintf(msg, msgsz, "search%s%s: pattern not found",
-                 backward ? " prev" : "", hex ? " (hex)" : "");
+        if (!backward)
+            snprintf(msg, msgsz,
+                     "search%s: reached end of file, no more matches "
+                     "(Alt+N searches backward)",
+                     hex ? " (hex)" : "");
+        else
+            snprintf(msg, msgsz,
+                     "search prev%s: reached start of file, no more matches "
+                     "(n searches forward)",
+                     hex ? " (hex)" : "");
         return;
     }
     hv_goto(v, found);
@@ -492,7 +502,7 @@ static void do_search(HexView *v, const char *pat, char *msg, size_t msgsz)
         snprintf(msg, msgsz, "search: empty pattern");
         return;
     }
-    run_search(v, buf, plen, is_hex ? 0 : 1, is_hex, 0, msg, msgsz);
+    run_search(v, buf, plen, is_hex ? 0 : 1, is_hex, 0, 1, msg, msgsz);
 }
 
 /* n / alt+n：用上次的模式继续向后 / 向前搜索 */
@@ -503,7 +513,7 @@ static void search_repeat(HexView *v, int backward, char *msg, size_t msgsz)
         return;
     }
     run_search(v, v->last_pat, v->last_pat_len, v->last_pat_nocase,
-               v->last_pat_hex, backward, msg, msgsz);
+               v->last_pat_hex, backward, 0, msg, msgsz);
 }
 
 /* save <len>：把光标开始的 len 字节写入 offset_<len>.ihex */

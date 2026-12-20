@@ -8,6 +8,10 @@
 
 #define HV_BYTES_PER_LINE 16
 
+/* 按需加载的块缓存大小（2 的幂）：既用于 hv_byte 的块缓存，
+ * 也作为搜索时的扫描缓冲（一次读入一段，块内用指针直接匹配） */
+#define HV_CACHE_SIZE (1024u * 1024u)
+
 /* 标记区域：从 start 开始的 len 个字节 */
 typedef struct {
     uint64_t start;
