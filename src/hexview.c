@@ -1104,7 +1104,7 @@ static void render_header(HexView *v, SB *sb)
         sb_printf(sb, "  modified=%d", v->nedits);
 }
 
-/* 切换属性：0=无, 1=光标反显, 2=mark 绿底, 3=未保存修改（黄底 + 黑字）
+/* 切换属性：0=无, 1=光标反显, 2=mark 黄底黑字, 3=未保存修改 红底黑字
  * （总是先关闭旧属性，且每次只用一个属性，避免背景色叠加混乱） */
 static void attr_out(SB *sb, int *cur, int want)
 {
@@ -1112,18 +1112,16 @@ static void attr_out(SB *sb, int *cur, int want)
         return;
     if (*cur == 1)
         sb_puts(sb, "\x1b[27m");
-    else if (*cur == 2)
-        sb_puts(sb, "\x1b[49m");
-    else if (*cur == 3)
+    else if (*cur == 2 || *cur == 3)
         sb_puts(sb, "\x1b[49;39m"); /* 恢复默认背景与前景 */
     *cur = 0;
 
     if (want == 1)
         sb_puts(sb, "\x1b[7m");
     else if (want == 2)
-        sb_puts(sb, "\x1b[42m");
+        sb_puts(sb, "\x1b[43;30m"); /* mark：黄底黑字 */
     else if (want == 3)
-        sb_puts(sb, "\x1b[43;30m"); /* 黄底黑字：与白色字节高对比 */
+        sb_puts(sb, "\x1b[41;30m"); /* 修改：红底黑字 */
     *cur = want;
 }
 

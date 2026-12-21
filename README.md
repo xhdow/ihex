@@ -15,8 +15,8 @@ bytes in place and write them back, or export them to a file.
 ## Features
 
 - **Lazy batch loading** — never reads the whole file; a 64 KiB block cache feeds the visible screen only.
-- **Classic hex + ASCII view** with reverse-video cursor, green background for marked regions and
-  **yellow background with black text for unsaved changes** (high contrast).
+- **Classic hex + ASCII view** with reverse-video cursor, **yellow background with black text for marked
+  regions** and **red background with black text for unsaved changes** (both high contrast).
 - **In-place editing** — `:set` overwrites bytes at the cursor; the argument's **prefix** picks the meaning
   (byte values, `&v` register fill, `-s` string, `-f` file); the changes stay in memory, highlighted until
   `:save` writes them back.
@@ -119,7 +119,7 @@ Enter command mode with `:`, type a command, press `Enter` to run it, `Esc` to c
 ### set syntax
 
 `set` overwrites data starting at the **cursor**; it never grows the file. The changes are kept in memory and
-rendered with a **yellow background and black text** until `:save` writes them back (the header then shows
+rendered with a **red background and black text** until `:save` writes them back (the header then shows
 `modified=N`).
 
 The argument's **prefix** picks the meaning; without a prefix it is parsed as byte values:
@@ -216,7 +216,7 @@ Fields that do not fit because the file ends under the cursor are shown as `--`.
 :unmark               clear the highlight under the cursor
 :v 16                 remember 16 bytes
 :export &v            export them to offset_16.ihex
-:set x414243          write 41 42 43 at the cursor (yellow/black highlight)
+:set x414243          write 41 42 43 at the cursor (red/black highlight)
 :set x65 100 x85 77   hex and decimal mixed
 :set &v               fill the mark under the cursor with v's low byte
 :set -s "hello world" write a string (quote values with spaces)
