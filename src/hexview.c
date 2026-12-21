@@ -1,6 +1,11 @@
 #define _FILE_OFFSET_BITS 64
-#ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L /* realpath() in hv_same_file */
+
+/* glibc 只在 __USE_MISC（_DEFAULT_SOURCE）或 XSI（_XOPEN_SOURCE >= 500）
+ * 命名空间里声明 realpath()，而单独定义 _POSIX_C_SOURCE 反而会关掉默认的
+ * _DEFAULT_SOURCE，导致 hv_same_file 里的 realpath 隐式声明告警。
+ * Linux（glibc / musl）上显式打开完整接口最稳妥，且只会增加声明、不会隐藏。 */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
 #endif
 
 #include "hexview.h"
