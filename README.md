@@ -2,20 +2,23 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**An interactive, terminal-based hexdump tool — jump, search, value parsing and export.**
+**An interactive, terminal-based hexdump tool — jump, search, value parsing, in-place editing and export.**
 
 `ihex` prints a file the way `hexdump` does (hex on the left, ASCII on the right), but instead of dumping
 everything at once it keeps a screen-sized *batch* in view and reads the rest on demand, so multi-gigabyte
 files open instantly. On top of that it adds vi-style navigation and a command line: jump to an arbitrary
-offset, search for bytes or strings, interpret the bytes under the cursor as integers, mark regions and
-export them to a file.
+offset, search for bytes or strings, interpret the bytes under the cursor as integers, mark regions, edit
+bytes in place and write them back, or export them to a file.
 
 ![screenshot.png](./screenshot.png)
 
 ## Features
 
 - **Lazy batch loading** — never reads the whole file; a 64 KiB block cache feeds the visible screen only.
-- **Classic hex + ASCII view** with reverse-video cursor and green background for marked regions.
+- **Classic hex + ASCII view** with reverse-video cursor, green background for marked regions and
+  **yellow background for unsaved changes**.
+- **In-place editing** — `:set` overwrites bytes at the cursor (literal values, the `v` register or a whole
+  file); the changes stay in memory, highlighted until `:save` writes them back.
 - **Vi-style command line** at the bottom-left (`:` to enter, `Esc` to cancel).
 - **Flexible jumps** — absolute, relative, end-of-file, marks, register, or the integer stored at the cursor.
 - **Search** — ASCII strings (case-insensitive) or raw hex bytes; stops at end of file / start of file with a notice, and `n` / `Alt+n` repeat.
@@ -26,7 +29,7 @@ export them to a file.
 - **Marks** — highlight any byte range, jump between them, clear them.
 - **Non-interactive dump** — `-n <length>` prints a byte range as plain hexdump output and exits,
   ready for pipes and scripts.
-- **Export** — write a byte range from the cursor into a standalone file.
+- **Export** — `:export` writes a byte range from the cursor into a standalone file.
 - **UTF-8 decoding** of arbitrary byte ranges, with code points and invalid-byte reporting.
 
 ## Build
@@ -90,7 +93,8 @@ ihex -o 4096 -n 0x100 data.bin | less    # length in hex works too
 | `n` / `Alt+n` | Search next / previous match (`N` also works for previous) |
 | `:` | Enter command mode |
 | `/` | Enter command mode pre-filled with a search |
-| `q`, `Ctrl-C` | Quit |
+| `q` | Quit; warns first when there are unsaved changes (`q!` discards them) |
+| `Ctrl-C` | Quit immediately |
 
 ## Commands
 
@@ -100,13 +104,41 @@ Enter command mode with `:`, type a command, press `Enter` to run it, `Esc` to c
 | --- | --- |
 | `goto <offset>` | Jump to an offset (see [goto syntax](#goto-syntax)) |
 | `/<pattern>` | Search forward; alias: `search <pattern>`, `find <pattern>` |
-| `save <length>` | Export `length` bytes from the cursor to `offset_<length>.ihex` |
+| `set <values>` | Overwrite data at the cursor (see [set syntax](#set-syntax)); stays highlighted until saved |
+| `save [file]` | Write the changes back to disk; by default into the current file, otherwise save the whole file elsewhere |
+| `export <length>` | Export `length` bytes from the cursor to `offset_<length>.ihex` |
 | `mark <length>` | Highlight the `length` bytes starting at the cursor |
 | `unmark` | Remove the mark containing the cursor |
 | `v [value]` | Set register `v`: no argument = cursor, `&i4` = integer at cursor, otherwise a literal |
 | `utf8 <length>` | Decode `length` bytes after the cursor as UTF-8 |
 | `help`, `?` | Show the command summary |
-| `q`, `quit` | Quit |
+| `q`, `quit` | Quit; warns first when there are unsaved changes, `q!` discards them |
+
+### set syntax
+
+`set` overwrites data starting at the **cursor**; it never grows the file. The changes are kept in memory and
+rendered with a **yellow background** until `:save` writes them back (the header then shows `modified=N`).
+
+| Input | Meaning |
+| --- | --- |
+| `:set x656667` | Continuous hex bytes `65 66 67` (an odd digit count gets a leading `0`: `x656` → `06 56`) |
+| `:set x65 x66 x67 100 x85 77` | Hex and decimal mixed; each value must be in `0..255` |
+| `:set &v` | Fill the mark under the cursor with the **low byte** of `v` (the cursor must be inside a mark) |
+| `:set <path>` | Overwrite with the content of `<path>`; if it does not fit in the remaining space the command fails and nothing is modified |
+| `:set &file <path>` | Same as `:set <path>` |
+
+The first token decides the mode: if it looks like a value the argument is parsed as a value list,
+otherwise the whole argument is treated as a file path.
+
+### save
+
+| Input | Meaning |
+| --- | --- |
+| `:save` | Write the changes back into the current file and clear the highlight |
+| `:save <file>` | Save the whole file (with the changes) under another name; **the original file stays modified**, so the highlight is kept |
+
+A `set` that would run past the end of the file is rejected instead of being truncated.
+The old `save <length>` is now `export <length>`.
 
 ### goto syntax
 
@@ -122,7 +154,7 @@ Enter command mode with `:`, type a command, press `Enter` to run it, `Esc` to c
 
 Out-of-range results are clamped to the file, negative results clamp to `0`.
 `&i*` / `&u*` are read using the current byte order (`e` toggles it).
-The numeric arguments of `save`, `mark` and `utf8` also accept `&v`, e.g. `save &v`.
+The numeric arguments of `export`, `mark` and `utf8` also accept `&v`, e.g. `export &v`.
 
 ### Search
 
@@ -171,7 +203,13 @@ Fields that do not fit because the file ends under the cursor are shown as `--`.
 :mark 64              highlight the next 64 bytes
 :unmark               clear the highlight under the cursor
 :v 16                 remember 16 bytes
-:save &v              export them to offset_16.ihex
+:export &v            export them to offset_16.ihex
+:set x414243          write 41 42 43 at the cursor (yellow highlight)
+:set x65 100 x85 77   hex and decimal mixed
+:set &v               fill the mark under the cursor with v's low byte
+:set patch.bin        overwrite from the cursor with patch.bin's content
+:save                 write the changes back into the current file
+:save backup.bin      save the whole file elsewhere, keep the original dirty
 ```
 
 ## How it works
@@ -181,6 +219,9 @@ Fields that do not fit because the file ends under the cursor are shown as `--`.
   (wide CJK characters count as two columns) so the display never wraps.
 - **On-demand batches** — visible bytes are served from a 64 KiB block cache; seeking outside the block
   re-reads only that block, so memory stays constant regardless of file size.
+- **Change buffer** — `:set` writes into a list of in-memory ranges (merged when they touch) instead of
+  rewriting the file; rendering, searching and reading all overlay it, and `:save` flushes those ranges
+  back to disk and drops the highlight.
 - **Input** — raw terminal input on both Windows (`ReadConsoleInput`, VT output) and POSIX (`termios`),
   with arrow keys, `Alt` combinations and the vi-style command line.
 

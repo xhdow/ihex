@@ -1,3 +1,7 @@
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -8,6 +12,15 @@
 #include "hexview.h"
 #include "sb.h"
 #include "term.h"
+
+/* 64 位文件定位（读取 :set <path> 的源文件用） */
+#ifdef _WIN32
+#define f_seek64 _fseeki64
+#define f_tell64 _ftelli64
+#else
+#define f_seek64 fseeko
+#define f_tell64 ftello
+#endif
 
 #define MAX_CMDBUF 256
 #define MAX_MSG 512
@@ -43,7 +56,9 @@ static void usage(FILE *f)
           "  n / alt+n        search next / previous match (N also works)\n"
           "  :                enter command mode (vi style, bottom-left)\n"
           "  /                enter search command (vi style)\n"
-          "  q, ctrl-c        quit\n"
+          "  q                quit; warns first if there are unsaved\n"
+          "                   changes (q! discards them)\n"
+          "  ctrl-c           quit immediately\n"
           "\n"
           "commands:\n"
           "  goto <offset>    jump to offset:\n"
@@ -60,7 +75,16 @@ static void usage(FILE *f)
           "                   (or Alt+N: start of file) and reports it;\n"
           "                   0xFF8899 searches hex bytes, /abc searches an\n"
           "                   ASCII string\n"
-          "  save <length>    save bytes from cursor to offset_<length>.ihex\n"
+          "  set <values>     overwrite bytes at the cursor (unsaved\n"
+          "                   changes stay highlighted until :save):\n"
+          "                     x656667...  continuous hex bytes\n"
+          "                     x65 100 x85 hex / decimal mixed\n"
+          "                     &v          fill the mark under the cursor\n"
+          "                                 with v's low byte\n"
+          "                     <path>      overwrite with a file's content\n"
+          "  save [file]      write the changes back to disk (default:\n"
+          "                   the current file, in place)\n"
+          "  export <length>  save bytes from cursor to offset_<length>.ihex\n"
           "                   (<length> may be &v)\n"
           "  mark <length>    highlight the region starting at the cursor\n"
           "  unmark           remove the mark under the cursor\n"
@@ -68,7 +92,8 @@ static void usage(FILE *f)
           "                   at cursor, otherwise a literal number\n"
           "  utf8 <length>    decode <length> bytes after cursor as UTF-8\n"
           "  help             show this help\n"
-          "  q / quit         quit\n",
+          "  q / quit         quit (waits while changes are unsaved;\n"
+          "                   q! quits and discards them)\n",
           f);
 }
 
@@ -392,6 +417,123 @@ static int parse_size(const char *s, uint64_t *out)
     return 1;
 }
 
+/* ------------------------------------------------------------------ set 解析 */
+
+/* s[0..n) 是否全为十六进制数字 */
+static int is_hexstr_n(const char *s, size_t n)
+{
+    if (n == 0)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (hexval(s[i]) < 0)
+            return 0;
+    }
+    return 1;
+}
+
+/* 第一个 token 是否像数值（x<hex> / 0x<hex> / 十进制）。
+ * :set 用它区分“数值列表”和“文件路径” */
+static int token_is_value(const char *s, size_t n)
+{
+    if (n == 0)
+        return 0;
+    if (s[0] == 'x' || s[0] == 'X')
+        return is_hexstr_n(s + 1, n - 1);
+    if (n > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+        return is_hexstr_n(s + 2, n - 2);
+    for (size_t i = 0; i < n; i++) {
+        if (!isdigit((unsigned char)s[i]))
+            return 0;
+    }
+    return 1;
+}
+
+/* 解析 :set 的数值列表，写入 out 并返回字节数；出错返回 0 并写入 err。
+ * 每个 token 要么是十六进制（x65 / 0x65，可连续写多个字节，奇数位补
+ * 前导 0），要么是 0..255 的十进制数，两者可以混排 */
+static size_t parse_set_values(const char *s, uint8_t *out, size_t cap,
+                               char *err, size_t errsz)
+{
+    size_t n = 0;
+    const char *p = s;
+
+    while (*p) {
+        while (isspace((unsigned char)*p))
+            p++;
+        if (!*p)
+            break;
+
+        const char *t = p;
+        while (*p && !isspace((unsigned char)*p))
+            p++;
+        size_t tn = (size_t)(p - t);
+
+        const char *digits = t;
+        size_t dn = tn;
+        int hex = 0;
+        if ((t[0] == 'x' || t[0] == 'X') && tn > 1) {
+            hex = 1;
+            digits = t + 1;
+            dn = tn - 1;
+        } else if (tn > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) {
+            hex = 1;
+            digits = t + 2;
+            dn = tn - 2;
+        }
+
+        if (hex) {
+            for (size_t k = 0; k < dn; k++) {
+                if (hexval(digits[k]) < 0) {
+                    snprintf(err, errsz, "bad hex value '%s'", t);
+                    return 0;
+                }
+            }
+            size_t nbytes = dn / 2 + dn % 2;
+            if (n + nbytes > cap) {
+                snprintf(err, errsz, "too many values (max %zu bytes)", cap);
+                return 0;
+            }
+            /* 奇数位补前导 0：x656 -> 06 56 */
+            size_t i = 0;
+            if (dn % 2 == 1) {
+                out[n++] = (uint8_t)hexval(digits[0]);
+                i = 1;
+            }
+            for (; i + 1 < dn; i += 2)
+                out[n++] =
+                    (uint8_t)((hexval(digits[i]) << 4) | hexval(digits[i + 1]));
+            continue;
+        }
+
+        if (dn == 0) {
+            snprintf(err, errsz, "empty value");
+            return 0;
+        }
+        if (n + 1 > cap) {
+            snprintf(err, errsz, "too many values (max %zu bytes)", cap);
+            return 0;
+        }
+        unsigned long long val = 0;
+        for (size_t k = 0; k < dn; k++) {
+            if (!isdigit((unsigned char)digits[k])) {
+                snprintf(err, errsz, "bad value '%s' (use x<hex> or 0..255)",
+                         t);
+                return 0;
+            }
+            val = val * 10ull + (unsigned long long)(digits[k] - '0');
+            if (val > 255) {
+                snprintf(err, errsz, "value %s out of range (0..255)", t);
+                return 0;
+            }
+        }
+        out[n++] = (uint8_t)val;
+    }
+
+    if (n == 0)
+        snprintf(err, errsz, "no values");
+    return n;
+}
+
 /* ------------------------------------------------------------------ 指令 */
 
 /* 执行一次搜索：记录模式供 n / alt+n 复用；
@@ -516,16 +658,16 @@ static void search_repeat(HexView *v, int backward, char *msg, size_t msgsz)
                v->last_pat_hex, backward, 0, msg, msgsz);
 }
 
-/* save <len>：把光标开始的 len 字节写入 offset_<len>.ihex */
-static void cmd_save(HexView *v, const char *arg, char *msg, size_t msgsz)
+/* export <len>：把光标开始的 len 字节写入 offset_<len>.ihex */
+static void cmd_export(HexView *v, const char *arg, char *msg, size_t msgsz)
 {
     uint64_t n = 0;
     if (!arg || !parse_num(v, arg, &n) || n == 0) {
-        snprintf(msg, msgsz, "save: need positive <length>");
+        snprintf(msg, msgsz, "export: need positive <length>");
         return;
     }
     if (v->cursor >= v->file_size) {
-        snprintf(msg, msgsz, "save: at end of file");
+        snprintf(msg, msgsz, "export: at end of file");
         return;
     }
 
@@ -539,7 +681,7 @@ static void cmd_save(HexView *v, const char *arg, char *msg, size_t msgsz)
 
     FILE *f = fopen(fname, "wb");
     if (!f) {
-        snprintf(msg, msgsz, "save: cannot create %s", fname);
+        snprintf(msg, msgsz, "export: cannot create %s", fname);
         return;
     }
 
@@ -568,12 +710,210 @@ static void cmd_save(HexView *v, const char *arg, char *msg, size_t msgsz)
 
     if (!ok) {
         remove(fname);
-        snprintf(msg, msgsz, "save: read/write error");
+        snprintf(msg, msgsz, "export: read/write error");
         return;
     }
     snprintf(msg, msgsz, "saved %" PRIu64 " bytes (0x%08" PRIX64 "..0x%08"
                          PRIX64 ") to %s",
              done, v->cursor, v->cursor + done - 1, fname);
+}
+
+/* ------------------------------------------------------------------ set / save */
+
+/* 用文件内容从光标处覆盖（文件必须放得下剩余空间） */
+static void cmd_set_file(HexView *v, const char *path, char *msg, size_t msgsz)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        snprintf(msg, msgsz, "set: cannot open %s", path);
+        return;
+    }
+
+    int64_t sz = -1;
+    if (f_seek64(f, 0, SEEK_END) == 0)
+        sz = f_tell64(f);
+    if (sz < 0 || f_seek64(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        snprintf(msg, msgsz, "set: cannot read %s", path);
+        return;
+    }
+
+    uint64_t size = (uint64_t)sz;
+    uint64_t avail = (v->file_size > v->cursor) ? v->file_size - v->cursor : 0;
+    if (size == 0) {
+        fclose(f);
+        snprintf(msg, msgsz, "set: %s is empty", path);
+        return;
+    }
+    if (size > avail) {
+        fclose(f);
+        snprintf(msg, msgsz,
+                 "set: %s is too large (%llu bytes, only %llu left at cursor)",
+                 path, (unsigned long long)size, (unsigned long long)avail);
+        return;
+    }
+    if (size > (uint64_t)SIZE_MAX) {
+        fclose(f);
+        snprintf(msg, msgsz, "set: %s is too large", path);
+        return;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)size);
+    if (!buf) {
+        fclose(f);
+        snprintf(msg, msgsz, "set: out of memory");
+        return;
+    }
+    if (fread(buf, 1, (size_t)size, f) != (size_t)size) {
+        free(buf);
+        fclose(f);
+        snprintf(msg, msgsz, "set: read error on %s", path);
+        return;
+    }
+    fclose(f);
+
+    char err[192];
+    if (!hv_write(v, v->cursor, buf, (size_t)size, err, sizeof(err))) {
+        free(buf);
+        snprintf(msg, msgsz, "set: %s", err);
+        return;
+    }
+    free(buf);
+    snprintf(msg, msgsz, "set %llu bytes from %s at 0x%08" PRIX64
+                         " (unsaved)",
+             (unsigned long long)size, path, v->cursor);
+}
+
+/* set：从光标处开始覆盖数据，参数可以是：
+ *   &v                       用 v 的低 8 位填充光标所在的 mark 区域
+ *   x656667... / x65 100 x85 十六进制与十进制混排的字节值
+ *   <path>                   用该文件的内容覆盖
+ * 修改只写进内存，:save 之后才落到磁盘 */
+static void cmd_set(HexView *v, const char *arg, char *msg, size_t msgsz)
+{
+    while (arg && isspace((unsigned char)*arg))
+        arg++;
+    if (!arg || !*arg) {
+        snprintf(msg, msgsz, "set: need <values>, &v or <path>");
+        return;
+    }
+
+    char err[192];
+
+    /* &file <path>：与直接给路径等价（兼容文档里的 :set &file 写法） */
+    if (arg[0] == '&' && !strncmp(arg, "&file", 5) &&
+        (arg[5] == '\0' || isspace((unsigned char)arg[5]))) {
+        const char *p = arg + 5;
+        while (isspace((unsigned char)*p))
+            p++;
+        if (!*p) {
+            snprintf(msg, msgsz, "set: need a file path after &file");
+            return;
+        }
+        cmd_set_file(v, p, msg, msgsz);
+        return;
+    }
+
+    /* &v：填充光标所在的 mark 区域 */
+    if (arg[0] == '&') {
+        if ((arg[1] != 'v' && arg[1] != 'V') || arg[2] != '\0') {
+            snprintf(msg, msgsz, "set: unknown spec '%s' (only &v)", arg);
+            return;
+        }
+        int idx = -1;
+        for (int i = 0; i < v->nmarks; i++) {
+            uint64_t s = v->marks[i].start;
+            if (v->cursor >= s && v->cursor < s + v->marks[i].len) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) {
+            snprintf(msg, msgsz, "set: no mark at cursor");
+            return;
+        }
+        uint64_t mlen = v->marks[idx].len;
+        uint8_t val = (uint8_t)(v->v_reg & 0xFF);
+        if (!hv_fill(v, v->marks[idx].start, mlen, val, err, sizeof(err))) {
+            snprintf(msg, msgsz, "set: %s", err);
+            return;
+        }
+        snprintf(msg, msgsz,
+                 "set: filled mark #%d (%llu bytes) with 0x%02X (unsaved)",
+                 idx + 1, (unsigned long long)mlen, val);
+        return;
+    }
+
+    /* 第一个 token 像数值 -> 数值列表；否则整体当作文件路径 */
+    const char *t = arg;
+    while (*t && !isspace((unsigned char)*t))
+        t++;
+    if (token_is_value(arg, (size_t)(t - arg))) {
+        uint8_t vals[512];
+        size_t n = parse_set_values(arg, vals, sizeof(vals), err, sizeof(err));
+        if (n == 0) {
+            snprintf(msg, msgsz, "set: %s", err);
+            return;
+        }
+        if (!hv_write(v, v->cursor, vals, n, err, sizeof(err))) {
+            snprintf(msg, msgsz, "set: %s", err);
+            return;
+        }
+        snprintf(msg, msgsz, "set %zu bytes at 0x%08" PRIX64 " (unsaved)", n,
+                 v->cursor);
+        return;
+    }
+
+    cmd_set_file(v, arg, msg, msgsz);
+}
+
+/* save [file]：把未保存的修改写回磁盘，默认写回当前文件（原地修改）；
+ * 指定其它文件时整文件另存，原文件的修改标记保留 */
+static void cmd_save(HexView *v, const char *arg, char *msg, size_t msgsz)
+{
+    while (arg && isspace((unsigned char)*arg))
+        arg++;
+    if (arg && !*arg)
+        arg = NULL;
+
+    if (arg) {
+        /* 旧的 :save <length> 已改成 :export <length>，这里给出提示 */
+        const char *t = arg;
+        while (*t && !isspace((unsigned char)*t))
+            t++;
+        size_t tn = (size_t)(t - arg);
+        int reg = (tn == 2 && arg[0] == '&' &&
+                   (arg[1] == 'v' || arg[1] == 'V'));
+        if (reg || token_is_value(arg, tn)) {
+            snprintf(msg, msgsz,
+                     "save: use 'export <length>' to export a range, "
+                     "':save [file]' writes changes back");
+            return;
+        }
+    }
+
+    char err[192];
+    int in_place = hv_same_file(v, arg);
+    int n = hv_modified(v);
+    if (in_place && n == 0) {
+        snprintf(msg, msgsz, "save: no modifications");
+        return;
+    }
+
+    if (!hv_save(v, arg, err, sizeof(err))) {
+        snprintf(msg, msgsz, "save: %s", err);
+        return;
+    }
+
+    const char *target = arg ? arg : v->path;
+    if (in_place)
+        snprintf(msg, msgsz, "saved %d change(s) to %s", n, target);
+    else if (n > 0)
+        snprintf(msg, msgsz,
+                 "saved to %s (original file still has %d unsaved change(s))",
+                 target, n);
+    else
+        snprintf(msg, msgsz, "copied to %s (no modifications)", target);
 }
 
 static void cmd_utf8(HexView *v, const char *arg, char *msg, size_t msgsz)
@@ -715,15 +1055,27 @@ static void exec_command(HexView *v, const char *line, char *msg, size_t msgsz,
             arg = NULL;
     }
 
-    if (!strcmp(cmd, "q") || !strcmp(cmd, "quit") || !strcmp(cmd, "q!")) {
+    /* q! / quit! 强制退出；q / quit 在有未保存修改时拦截一次 */
+    if (!strcmp(cmd, "q!") || !strcmp(cmd, "quit!")) {
+        *quit = 1;
+        return;
+    }
+    if (!strcmp(cmd, "q") || !strcmp(cmd, "quit")) {
+        if (hv_modified(v) > 0) {
+            snprintf(msg, msgsz,
+                     "unsaved changes: ':save' writes them, 'q!' discards "
+                     "them");
+            return;
+        }
         *quit = 1;
         return;
     }
 
     if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) {
         snprintf(msg, msgsz,
-                 "goto <off> | /<pat> | save <n> | mark <n> | unmark | "
-                 "v [val] | utf8 <n> | q");
+                 "set <vals>/&v/<file> | save [file] | export <n> | "
+                 "goto <off> | /<pat> | mark <n> | unmark | v [val] | "
+                 "utf8 <n> | q");
         return;
     }
 
@@ -750,8 +1102,18 @@ static void exec_command(HexView *v, const char *line, char *msg, size_t msgsz,
         return;
     }
 
+    if (!strcmp(cmd, "set")) {
+        cmd_set(v, arg, msg, msgsz);
+        return;
+    }
+
     if (!strcmp(cmd, "save")) {
         cmd_save(v, arg, msg, msgsz);
+        return;
+    }
+
+    if (!strcmp(cmd, "export")) {
+        cmd_export(v, arg, msg, msgsz);
         return;
     }
 
@@ -1023,7 +1385,13 @@ int main(int argc, char **argv)
                     if (ch == 'n')
                         search_repeat(&hv, 1, msg, sizeof(msg));
                 } else if (ch == 'q') {
-                    quit = 1;
+                    /* 有未保存修改时先提示一次，q! 才直接丢弃退出 */
+                    if (hv_modified(&hv) > 0)
+                        snprintf(msg, sizeof(msg),
+                                 "unsaved changes: ':save' writes them, "
+                                 "'q!' discards them");
+                    else
+                        quit = 1;
                 } else if (ch == ':') {
                     mode = MODE_COMMAND;
                     cmdbuf[0] = '\0';

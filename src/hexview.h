@@ -18,6 +18,14 @@ typedef struct {
     uint64_t len;
 } Mark;
 
+/* 未保存的修改：data 覆盖文件中 [start, start+len) 的内容。
+ * 列表按 start 排序、互不重叠、互不相邻（相邻区间会被合并） */
+typedef struct {
+    uint64_t start;
+    uint64_t len;
+    uint8_t *data;
+} Edit;
+
 typedef struct {
     FILE *fp;
     char *path;
@@ -42,6 +50,11 @@ typedef struct {
     Mark *marks;
     int nmarks;
     int marks_cap;
+
+    /* 未保存的修改（原地覆盖，不改变文件长度） */
+    Edit *edits;
+    int nedits;
+    int edits_cap;
 
     /* 按需加载的块缓存（不整文件读入内存） */
     uint8_t *cache;
@@ -79,6 +92,24 @@ int hv_unmark(HexView *v);
 int hv_mark_at(const HexView *v, uint64_t off);
 /* 找到第一个 start > / < cursor 的 mark，返回 1 并输出其起始偏移 */
 int hv_next_mark(const HexView *v, int forward, uint64_t *out);
+
+/* ---- 修改 / 保存 ---- */
+/* 用 data 覆盖 [off, off+len)（不改变文件长度）。数据只写入内存中的
+ * 修改区，需 :save 才落到磁盘。越界或内存不足返回 0 并写入 err */
+int hv_write(HexView *v, uint64_t off, const uint8_t *data, size_t len,
+             char *err, size_t errsz);
+/* 用 val 填充 [off, off+len)，语义同 hv_write */
+int hv_fill(HexView *v, uint64_t off, uint64_t len, uint8_t val, char *err,
+            size_t errsz);
+/* 偏移 off 是否落在未保存的修改内 */
+int hv_modified_at(const HexView *v, uint64_t off);
+/* 未保存的修改区间数（0 = 与磁盘一致） */
+int hv_modified(const HexView *v);
+/* path 与当前文件是否指向同一个文件（NULL = 当前文件） */
+int hv_same_file(const HexView *v, const char *path);
+/* 把修改写入 path（NULL = 当前文件）。写入当前文件成功后清除修改标记；
+ * 写入其它文件时保留标记（原文件仍未保存）。失败返回 0 并写入 err */
+int hv_save(HexView *v, const char *path, char *err, size_t errsz);
 
 /* ---- 搜索 ---- */
 /* 在 [start, end) 内查找 pat，找到返回 1 并输出偏移；

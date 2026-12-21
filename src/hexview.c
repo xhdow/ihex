@@ -1,4 +1,7 @@
 #define _FILE_OFFSET_BITS 64
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L /* realpath() in hv_same_file */
+#endif
 
 #include "hexview.h"
 
@@ -16,6 +19,8 @@
 #endif
 
 /* ------------------------------------------------------------------ 基础 */
+
+static int edit_find(const HexView *v, uint64_t off);
 
 static char *dup_str(const char *s)
 {
@@ -41,6 +46,12 @@ int hv_byte(HexView *v, uint64_t off, uint8_t *out)
 {
     if (off >= v->file_size)
         return 0;
+    /* 未保存的修改覆盖磁盘内容 */
+    int e = edit_find(v, off);
+    if (e >= 0) {
+        *out = v->edits[e].data[off - v->edits[e].start];
+        return 1;
+    }
     if (off < v->cache_start || off >= v->cache_start + v->cache_len) {
         if (!cache_fill(v, off))
             return 0;
@@ -109,6 +120,328 @@ void hv_close(HexView *v)
     v->marks = NULL;
     v->nmarks = 0;
     v->marks_cap = 0;
+    for (int i = 0; i < v->nedits; i++)
+        free(v->edits[i].data);
+    free(v->edits);
+    v->edits = NULL;
+    v->nedits = 0;
+    v->edits_cap = 0;
+}
+
+/* ------------------------------------------------------------------ 修改 */
+
+/* 第一个 start > off 的修改区间下标（二分） */
+static int edit_upper(const HexView *v, uint64_t off)
+{
+    int lo = 0, hi = v->nedits;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (v->edits[mid].start <= off)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* 覆盖 off 的修改区间下标，不存在返回 -1 */
+static int edit_find(const HexView *v, uint64_t off)
+{
+    int i = edit_upper(v, off) - 1;
+    if (i < 0)
+        return -1;
+    if (off >= v->edits[i].start + v->edits[i].len)
+        return -1;
+    return i;
+}
+
+int hv_modified_at(const HexView *v, uint64_t off)
+{
+    return edit_find(v, off) >= 0;
+}
+
+int hv_modified(const HexView *v)
+{
+    return v->nedits;
+}
+
+/* 把 [lo, hi) 写入修改区：data 非 NULL 时拷贝 data，否则填充值 val。
+ * 与已有区间重叠或相邻时合并成一个区间，保持列表有序且紧凑。 */
+static int edit_put(HexView *v, uint64_t lo, uint64_t hi,
+                    const uint8_t *data, uint8_t val, char *err, size_t errsz)
+{
+    if (hi <= lo)
+        return 1;
+    if (v->file_size == 0 || lo >= v->file_size || hi > v->file_size) {
+        uint64_t avail = (v->file_size > lo) ? v->file_size - lo : 0;
+        snprintf(err, errsz,
+                 "exceeds end of file (%llu bytes, only %llu left)",
+                 (unsigned long long)(hi - lo), (unsigned long long)avail);
+        return 0;
+    }
+
+    /* 找出与 [lo, hi) 重叠或相邻的区间，同时得到合并后的范围 */
+    uint64_t nlo = lo, nhi = hi;
+    int first = -1, last = -1;
+    for (int i = 0; i < v->nedits; i++) {
+        uint64_t s = v->edits[i].start;
+        uint64_t e = s + v->edits[i].len;
+        if (s <= hi && lo <= e) {
+            if (first < 0)
+                first = i;
+            last = i;
+            if (s < nlo)
+                nlo = s;
+            if (e > nhi)
+                nhi = e;
+        }
+    }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)(nhi - nlo));
+    if (!buf) {
+        snprintf(err, errsz, "out of memory");
+        return 0;
+    }
+
+    /* 先铺旧数据，再用新数据覆盖，保证“后写的覆盖先写的” */
+    for (int i = first; i >= 0 && i <= last; i++) {
+        const Edit *e = &v->edits[i];
+        memcpy(buf + (e->start - nlo), e->data, (size_t)e->len);
+        free(v->edits[i].data);
+        v->edits[i].data = NULL;
+    }
+    if (data)
+        memcpy(buf + (lo - nlo), data, hi - lo);
+    else
+        memset(buf + (lo - nlo), val, (size_t)(hi - lo));
+
+    if (first < 0) {
+        /* 无重叠：插入到按 start 排序的位置 */
+        if (v->nedits == v->edits_cap) {
+            int cap = v->edits_cap ? v->edits_cap * 2 : 8;
+            Edit *p = (Edit *)realloc(v->edits, (size_t)cap * sizeof(Edit));
+            if (!p) {
+                free(buf);
+                snprintf(err, errsz, "out of memory");
+                return 0;
+            }
+            v->edits = p;
+            v->edits_cap = cap;
+        }
+        int pos = edit_upper(v, lo);
+        memmove(&v->edits[pos + 1], &v->edits[pos],
+                (size_t)(v->nedits - pos) * sizeof(Edit));
+        v->nedits++;
+        v->edits[pos].start = nlo;
+        v->edits[pos].len = nhi - nlo;
+        v->edits[pos].data = buf;
+        return 1;
+    }
+
+    /* 合并：[first, last] 被替换成一个新区间 */
+    v->edits[first].start = nlo;
+    v->edits[first].len = nhi - nlo;
+    v->edits[first].data = buf;
+    int extra = last - first;
+    for (int i = last + 1; i < v->nedits; i++)
+        v->edits[i - extra] = v->edits[i];
+    v->nedits -= extra;
+    return 1;
+}
+
+int hv_write(HexView *v, uint64_t off, const uint8_t *data, size_t len,
+             char *err, size_t errsz)
+{
+    if (len == 0)
+        return 1;
+    if (!data) {
+        snprintf(err, errsz, "no data");
+        return 0;
+    }
+    if (off > UINT64_MAX - (uint64_t)len) {
+        snprintf(err, errsz, "bad offset");
+        return 0;
+    }
+    return edit_put(v, off, off + (uint64_t)len, data, 0, err, errsz);
+}
+
+int hv_fill(HexView *v, uint64_t off, uint64_t len, uint8_t val, char *err,
+            size_t errsz)
+{
+    if (len == 0)
+        return 1;
+    if (off > UINT64_MAX - len) {
+        snprintf(err, errsz, "bad offset");
+        return 0;
+    }
+    return edit_put(v, off, off + len, NULL, val, err, errsz);
+}
+
+/* 两个路径是否指向同一个文件：先比字符串，再比规范化后的绝对路径 */
+int hv_same_file(const HexView *v, const char *path)
+{
+    if (!path || !*path)
+        return 1;
+    if (!v->path)
+        return 0;
+    if (!strcmp(path, v->path))
+        return 1;
+
+    char a[4096], b[4096];
+#ifdef _WIN32
+    if (_fullpath(a, path, sizeof(a)) && _fullpath(b, v->path, sizeof(b)))
+        return _stricmp(a, b) == 0;
+#else
+    if (realpath(path, a) && realpath(v->path, b))
+        return strcmp(a, b) == 0;
+#endif
+    return 0;
+}
+
+/* 把修改写回磁盘 */
+static int save_in_place(HexView *v, char *err, size_t errsz)
+{
+    FILE *f = fopen(v->path, "r+b");
+    if (!f) {
+        snprintf(err, errsz, "cannot open %s for writing", v->path);
+        return 0;
+    }
+
+    int ok = 1;
+    for (int i = 0; i < v->nedits && ok; i++) {
+        const Edit *e = &v->edits[i];
+        if (hv_fseek(f, (int64_t)e->start, SEEK_SET) != 0 ||
+            fwrite(e->data, 1, (size_t)e->len, f) != (size_t)e->len)
+            ok = 0;
+    }
+    if (fclose(f) != 0)
+        ok = 0;
+    if (!ok) {
+        snprintf(err, errsz, "write error on %s", v->path);
+        return 0;
+    }
+
+    /* 磁盘内容已更新：清空修改标记并让缓存失效（下次读取重新加载） */
+    for (int i = 0; i < v->nedits; i++)
+        free(v->edits[i].data);
+    free(v->edits);
+    v->edits = NULL;
+    v->nedits = 0;
+    v->edits_cap = 0;
+    v->cache_start = 0;
+    v->cache_len = 0;
+    return 1;
+}
+
+/* 另存为：整文件流式复制，修改区间用新数据顶替（原文件的修改保留） */
+static int save_copy(HexView *v, const char *path, char *err, size_t errsz)
+{
+    FILE *out = fopen(path, "wb");
+    if (!out) {
+        snprintf(err, errsz, "cannot create %s", path);
+        return 0;
+    }
+
+    enum { COPY_CHUNK = 64 * 1024 };
+    uint8_t *buf = (uint8_t *)malloc(COPY_CHUNK);
+    if (!buf) {
+        fclose(out);
+        snprintf(err, errsz, "out of memory");
+        return 0;
+    }
+
+    int ok = 1;
+    uint64_t off = 0;
+    while (off < v->file_size && ok) {
+        int cur = edit_find(v, off);
+        if (cur >= 0) {
+            /* 当前位置在修改区间内：直接写出修改后的数据 */
+            const Edit *e = &v->edits[cur];
+            uint64_t n = e->start + e->len - off;
+            if (fwrite(e->data + (off - e->start), 1, (size_t)n, out) !=
+                (size_t)n)
+                ok = 0;
+            off += n;
+            continue;
+        }
+
+        /* 下一个修改区间之前的部分照抄源文件 */
+        uint64_t next = v->file_size;
+        for (int i = 0; i < v->nedits; i++) {
+            if (v->edits[i].start > off && v->edits[i].start < next)
+                next = v->edits[i].start;
+        }
+        uint64_t n = next - off;
+        if (n > (uint64_t)COPY_CHUNK)
+            n = COPY_CHUNK;
+        if (hv_fseek(v->fp, (int64_t)off, SEEK_SET) != 0 ||
+            fread(buf, 1, (size_t)n, v->fp) != (size_t)n ||
+            fwrite(buf, 1, (size_t)n, out) != (size_t)n)
+            ok = 0;
+        off += n;
+    }
+
+    free(buf);
+    if (fclose(out) != 0)
+        ok = 0;
+    if (!ok) {
+        snprintf(err, errsz, "write error on %s", path);
+        return 0;
+    }
+    return 1;
+}
+
+int hv_save(HexView *v, const char *path, char *err, size_t errsz)
+{
+    const char *target = (path && *path) ? path : v->path;
+    if (!target) {
+        snprintf(err, errsz, "no file to save");
+        return 0;
+    }
+    if (hv_same_file(v, target))
+        return save_in_place(v, err, errsz);
+    return save_copy(v, target, err, errsz);
+}
+
+/* 返回当前缓存块 [cache_start, cache_start + cache_len) 的逻辑数据
+ * （即叠加上未保存的修改）：无修改时直接返回缓存指针；有修改时把内容
+ * 复制到 *tmp，由调用者负责 free。 *tmp 初始为 NULL。 */
+static const uint8_t *block_data(HexView *v, uint8_t **tmp)
+{
+    *tmp = NULL;
+    if (v->nedits == 0 || v->cache_len == 0)
+        return v->cache;
+
+    uint64_t lo = v->cache_start;
+    uint64_t hi = v->cache_start + v->cache_len;
+    int touch = 0;
+    for (int i = 0; i < v->nedits; i++) {
+        uint64_t s = v->edits[i].start;
+        uint64_t e = s + v->edits[i].len;
+        if (s < hi && lo < e) {
+            touch = 1;
+            break;
+        }
+    }
+    if (!touch)
+        return v->cache;
+
+    uint8_t *b = (uint8_t *)malloc(v->cache_len);
+    if (!b)
+        return v->cache; /* 内存不足时退回磁盘内容，保证搜索仍可用 */
+    memcpy(b, v->cache, v->cache_len);
+    for (int i = 0; i < v->nedits; i++) {
+        uint64_t s = v->edits[i].start;
+        uint64_t e = s + v->edits[i].len;
+        if (e <= lo || s >= hi)
+            continue;
+        uint64_t from = (s > lo) ? s : lo;
+        uint64_t to = (e < hi) ? e : hi;
+        memcpy(b + (from - lo), v->edits[i].data + (from - s),
+               (size_t)(to - from));
+    }
+    *tmp = b;
+    return b;
 }
 
 /* ------------------------------------------------------------------ mark / 搜索 */
@@ -365,10 +698,14 @@ int hv_find(HexView *v, const uint8_t *pat, size_t plen, uint64_t start,
         if (stop > last)
             stop = last;
 
-        const uint8_t *buf = v->cache + (start - v->cache_start);
+        uint8_t *tmp = NULL;
+        const uint8_t *base = block_data(v, &tmp);
+        const uint8_t *buf = base + (start - v->cache_start);
         size_t count = (size_t)(stop - start) + 1;
         size_t idx;
-        if (find_in_buf(buf, count, pat, plen, low, &idx)) {
+        int hit = find_in_buf(buf, count, pat, plen, low, &idx);
+        free(tmp);
+        if (hit) {
             *out = start + (uint64_t)idx;
             return 1;
         }
@@ -410,15 +747,18 @@ int hv_find_last(HexView *v, const uint8_t *pat, size_t plen, uint64_t start,
         uint64_t from = (hi < hi_in) ? hi : hi_in;
 
         if (lo <= from) {
-            const uint8_t *buf = v->cache;
+            uint8_t *tmp = NULL;
+            const uint8_t *buf = block_data(v, &tmp);
             for (uint64_t c = from;; c--) {
                 if (match_buf(buf + (c - v->cache_start), pat, plen, low)) {
                     *out = c;
+                    free(tmp);
                     return 1;
                 }
                 if (c == lo)
                     break;
             }
+            free(tmp);
         }
 
         if (lo <= start)
@@ -760,16 +1100,19 @@ static void render_header(HexView *v, SB *sb)
 {
     sb_printf(sb, " ihex  %s  size=%" PRIu64 "  view=0x%08" PRIX64 "  step=%d",
               file_base(v->path), v->file_size, v->view_start, v->step);
+    if (v->nedits > 0)
+        sb_printf(sb, "  modified=%d", v->nedits);
 }
 
-/* 切换属性：0=无, 1=光标反显, 2=mark 背景（总是先关闭旧属性） */
+/* 切换属性：0=无, 1=光标反显, 2=mark 绿底, 3=未保存修改黄底
+ * （总是先关闭旧属性，且每次只用一个属性，避免背景色叠加混乱） */
 static void attr_out(SB *sb, int *cur, int want)
 {
     if (*cur == want)
         return;
     if (*cur == 1)
         sb_puts(sb, "\x1b[27m");
-    else if (*cur == 2)
+    else if (*cur == 2 || *cur == 3)
         sb_puts(sb, "\x1b[49m");
     *cur = 0;
 
@@ -777,7 +1120,23 @@ static void attr_out(SB *sb, int *cur, int want)
         sb_puts(sb, "\x1b[7m");
     else if (want == 2)
         sb_puts(sb, "\x1b[42m");
+    else if (want == 3)
+        sb_puts(sb, "\x1b[43m");
     *cur = want;
+}
+
+/* 单个字节的显示属性：光标 > 未保存修改 > mark */
+static int byte_attr(HexView *v, uint64_t o, int has, int is_cur)
+{
+    if (!has)
+        return 0;
+    if (is_cur)
+        return 1;
+    if (hv_modified_at(v, o))
+        return 3;
+    if (hv_mark_at(v, o))
+        return 2;
+    return 0;
 }
 
 static void render_data_line(HexView *v, SB *sb, uint64_t off)
@@ -789,10 +1148,8 @@ static void render_data_line(HexView *v, SB *sb, uint64_t off)
         uint64_t o = off + (uint64_t)i;
         uint8_t b = 0;
         int has = (o < v->file_size) && hv_byte(v, o, &b);
-        int is_cur = has && (o == v->cursor);
-        int in_mark = has && hv_mark_at(v, o);
 
-        attr_out(sb, &attr, is_cur ? 1 : (in_mark ? 2 : 0));
+        attr_out(sb, &attr, byte_attr(v, o, has, has && (o == v->cursor)));
         if (has)
             sb_printf(sb, "%02X ", b);
         else
@@ -807,11 +1164,9 @@ static void render_data_line(HexView *v, SB *sb, uint64_t off)
         uint64_t o = off + (uint64_t)i;
         uint8_t b = 0;
         int has = (o < v->file_size) && hv_byte(v, o, &b);
-        int is_cur = has && (o == v->cursor);
-        int in_mark = has && hv_mark_at(v, o);
         char c = (has && b >= 0x20 && b < 0x7e) ? (char)b : '.';
 
-        attr_out(sb, &attr, is_cur ? 1 : (in_mark ? 2 : 0));
+        attr_out(sb, &attr, byte_attr(v, o, has, has && (o == v->cursor)));
         sb_putc(sb, c);
     }
     attr_out(sb, &attr, 0);
