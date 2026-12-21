@@ -20,7 +20,7 @@ bytes in place and write them back, or export them to a file.
 - **In-place editing** — `:set` overwrites bytes at the cursor; the argument's **prefix** picks the meaning
   (byte values, `&v` register fill, `-s` string, `-f` file); the changes stay in memory, highlighted until
   `:save` writes them back.
-- **Dedicated help page** — `:help` / `:?` opens a full-screen, scrollable help page (any key closes it).
+- **Dedicated help page** — `:help` / `:?` opens a full-screen, scrollable help page (`Esc` / `Enter` / `q` closes it).
 - **Vi-style command line** at the bottom-left (`:` to enter, `Esc` to cancel).
 - **Flexible jumps** — absolute, relative, end-of-file, marks, register, or the integer stored at the cursor.
 - **Search** — ASCII strings (case-insensitive) or raw hex bytes; stops at end of file / start of file with a notice, and `n` / `Alt+n` repeat.
@@ -113,7 +113,7 @@ Enter command mode with `:`, type a command, press `Enter` to run it, `Esc` to c
 | `unmark` | Remove the mark containing the cursor |
 | `v [value]` | Set register `v`: no argument = cursor, `&i4` = integer at cursor, otherwise a literal |
 | `utf8 <length>` | Decode `length` bytes after the cursor as UTF-8 |
-| `help`, `?` | Open the full-screen help page (arrow / page keys scroll, any key closes) |
+| `help`, `?` | Open the full-screen help page (`↑` `↓` `PgUp` `PgDn` `Home` `End` scroll, `Esc` / `Enter` / `q` closes) |
 | `q`, `quit` | Quit; warns first when there are unsaved changes, `q!` discards them |
 
 ### set syntax

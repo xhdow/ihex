@@ -1480,8 +1480,8 @@ int main(int argc, char **argv)
         sb_clear(&sb);
         if (help_mode) {
             hv_render_text(&hv, &sb, HELP_TEXT, help_top,
-                           " help page   any key closes   up/down/pgup/pgdn "
-                           "scroll");
+                           " help page   esc / enter / q closes   "
+                           "up/down/pgup/pgdn scroll");
         } else {
             hv_render(&hv, &sb, mode == MODE_COMMAND, cmdbuf, msg);
         }
@@ -1494,7 +1494,9 @@ int main(int argc, char **argv)
             break; /* 输入流不可用或已关闭（EOF） */
         msg[0] = '\0'; /* 每次按键后清除提示信息 */
 
-        /* help 页：方向键滚动，其余按键关闭（Ctrl-C 直接退出） */
+        /* help 页：方向键 / 翻页键滚动，Esc / Enter / q 关闭。
+         * 只认这几个明确的关闭键，其余一律忽略（包括解析异常的
+         * KEY_OTHER 和转义序列的尾巴），避免误读的字节把页面关掉 */
         if (help_mode) {
             switch (k) {
             case KEY_UP:
@@ -1518,8 +1520,15 @@ int main(int argc, char **argv)
             case KEY_CTRL_C:
                 quit = 1;
                 break;
-            default:
+            case KEY_ESC:
+            case KEY_ENTER:
                 help_mode = 0;
+                break;
+            case KEY_CHAR:
+                if ((ch == 'q' || ch == 'Q') && !(mods & MOD_ALT))
+                    help_mode = 0;
+                break;
+            default: /* KEY_OTHER、←/→ 等：忽略 */
                 break;
             }
             if (help_top < 0)

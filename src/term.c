@@ -216,38 +216,62 @@ static int read_byte(unsigned char *b, int timeout_ms)
     return n == 1;
 }
 
-static Key read_escape(int *ch, unsigned *mods)
+/* 丢弃已经排队的输入。用于转义序列解析失败后重新同步：半截序列的尾巴
+ * 如果留在队列里，会被当成新按键（按住方向键自动重复时尤其容易出事）。 */
+static void flush_input(void)
 {
     unsigned char b;
-    if (!read_byte(&b, 30))
-        return KEY_ESC;
-    if (b != '[' && b != 'O') {
-        /* ESC + 可打印字符 = Alt + 字符 */
-        if (b >= 32 && b < 127) {
-            if (ch)
-                *ch = b;
-            if (mods)
-                *mods = MOD_ALT;
-            return KEY_CHAR;
-        }
-        if (mods)
-            *mods = 0;
-        return KEY_OTHER;
-    }
+    for (int i = 0; i < 4096 && read_byte(&b, 0); i++)
+        ;
+}
 
-    unsigned char seq[8];
-    int len = 0;
-    while (len < (int)sizeof(seq)) {
-        if (!read_byte(&b, 30))
-            break;
-        seq[len++] = b;
-        if (b >= 0x40 && b <= 0x7E)
-            break;
-    }
-    if (len == 0)
-        return KEY_OTHER;
+/* 转义序列内相邻字节的等待上限。自动重复、SSH 抖动都可能让同一序列的
+ * 几个字节晚一点到，这里放宽到 100ms；独立按 Esc 也只是多等这么久。 */
+#define ESC_BYTE_TIMEOUT_MS 100
 
+/* 把已读到的序列字节（不含开头的 ESC 与 '[' / 'O'）映射成按键；
+ * 识别不了返回 KEY_OTHER。 */
+static Key seq_to_key(const unsigned char *seq, int len)
+{
+    if (len <= 0)
+        return KEY_OTHER;
     unsigned char last = seq[len - 1];
+
+    /* ESC [ <n> ~ 形式：5=PageUp 6=PageDown 1/7=Home 4/8=End。
+     * '~' 可能因为字节分片晚到，此时按已读到的数字解析。 */
+    int tilde = (last == '~');
+    int digits_end = tilde ? len - 1 : len;
+    if (tilde || (last >= '0' && last <= '9')) {
+        int num = 0, digits = 0, ok = 1;
+        for (int i = 0; i < digits_end; i++) {
+            unsigned char c = seq[i];
+            if (c == ';')
+                break; /* 后面是修饰键，本程序用不到 */
+            if (c < '0' || c > '9' || ++digits > 2) {
+                ok = 0;
+                break;
+            }
+            num = num * 10 + (c - '0');
+        }
+        if (ok && digits > 0) {
+            switch (num) {
+            case 1:
+            case 7:
+                return KEY_HOME;
+            case 4:
+            case 8:
+                return KEY_END;
+            case 5:
+                return KEY_PGUP;
+            case 6:
+                return KEY_PGDN;
+            default:
+                break; /* F1..F12 等其它序列 */
+            }
+        }
+        return KEY_OTHER;
+    }
+
     switch (last) {
     case 'A':
         return KEY_UP;
@@ -261,13 +285,47 @@ static Key read_escape(int *ch, unsigned *mods)
         return KEY_HOME;
     case 'F':
         return KEY_END;
-    case '5':
-        return KEY_PGUP;
-    case '6':
-        return KEY_PGDN;
     default:
         return KEY_OTHER;
     }
+}
+
+static Key read_escape(int *ch, unsigned *mods)
+{
+    unsigned char b;
+    if (!read_byte(&b, ESC_BYTE_TIMEOUT_MS))
+        return KEY_ESC;
+    if (b != '[' && b != 'O') {
+        /* ESC + 可打印字符 = Alt + 字符 */
+        if (b >= 32 && b < 127) {
+            if (ch)
+                *ch = b;
+            if (mods)
+                *mods = MOD_ALT;
+            return KEY_CHAR;
+        }
+        flush_input(); /* 后面可能还挂着半截序列 */
+        if (mods)
+            *mods = 0;
+        return KEY_OTHER;
+    }
+
+    unsigned char seq[8];
+    int len = 0;
+    int complete = 0;
+    while (len < (int)sizeof(seq)) {
+        if (!read_byte(&b, ESC_BYTE_TIMEOUT_MS))
+            break; /* 序列没读完就断了 */
+        seq[len++] = b;
+        if (b >= 0x40 && b <= 0x7E) {
+            complete = 1;
+            break;
+        }
+    }
+    Key k = seq_to_key(seq, len);
+    if (!complete)
+        flush_input(); /* 丢掉可能已在队列里的尾巴，重新对齐字节流 */
+    return k;
 }
 
 Key term_read_key(int *ch, unsigned *mods)
