@@ -1104,7 +1104,7 @@ static void render_header(HexView *v, SB *sb)
         sb_printf(sb, "  modified=%d", v->nedits);
 }
 
-/* 切换属性：0=无, 1=光标反显, 2=mark 绿底, 3=未保存修改黄底
+/* 切换属性：0=无, 1=光标反显, 2=mark 绿底, 3=未保存修改（黄底 + 黑字）
  * （总是先关闭旧属性，且每次只用一个属性，避免背景色叠加混乱） */
 static void attr_out(SB *sb, int *cur, int want)
 {
@@ -1112,8 +1112,10 @@ static void attr_out(SB *sb, int *cur, int want)
         return;
     if (*cur == 1)
         sb_puts(sb, "\x1b[27m");
-    else if (*cur == 2 || *cur == 3)
+    else if (*cur == 2)
         sb_puts(sb, "\x1b[49m");
+    else if (*cur == 3)
+        sb_puts(sb, "\x1b[49;39m"); /* 恢复默认背景与前景 */
     *cur = 0;
 
     if (want == 1)
@@ -1121,7 +1123,7 @@ static void attr_out(SB *sb, int *cur, int want)
     else if (want == 2)
         sb_puts(sb, "\x1b[42m");
     else if (want == 3)
-        sb_puts(sb, "\x1b[43m");
+        sb_puts(sb, "\x1b[43;30m"); /* 黄底黑字：与白色字节高对比 */
     *cur = want;
 }
 
@@ -1269,5 +1271,58 @@ void hv_render(HexView *v, SB *sb, int cmd_mode, const char *cmd, const char *ms
         sb_puts(sb, "\x1b[K");
         if (r != rows - 1)
             sb_puts(sb, "\r\n");
+    }
+}
+
+/* 渲染一页纯文本（help 页）：行布局与 hv_render 一致（每行裁剪 + 清行尾），
+ * 从 text 的第 first_line 行开始显示，footer 独占最后一行 */
+void hv_render_text(HexView *v, SB *sb, const char *text, int first_line,
+                    const char *footer)
+{
+    int rows = v->rows;
+    int cols = v->cols;
+    int body = rows;
+    if (footer)
+        body = (rows > 1) ? rows - 1 : 0;
+
+    if (first_line < 0)
+        first_line = 0;
+    sb_puts(sb, "\x1b[H");
+
+    int line = 0;
+    int shown = 0;
+    const char *p = text ? text : "";
+    while (*p && shown < body) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (line >= first_line) {
+            size_t mark = sb->len;
+            sb_putn(sb, p, len);
+            truncate_row(sb, mark, cols);
+            sb_puts(sb, "\x1b[K");
+            shown++;
+            if (shown < body)
+                sb_puts(sb, "\r\n");
+        }
+        line++;
+        if (!nl)
+            break;
+        p = nl + 1;
+    }
+    /* 文本不足一屏时把剩余行清空，避免残留上一帧内容 */
+    while (shown < body) {
+        sb_puts(sb, "\x1b[K");
+        shown++;
+        if (shown < body)
+            sb_puts(sb, "\r\n");
+    }
+
+    if (footer) {
+        if (shown > 0)
+            sb_puts(sb, "\r\n");
+        size_t mark = sb->len;
+        sb_puts(sb, footer);
+        truncate_row(sb, mark, cols);
+        sb_puts(sb, "\x1b[K");
     }
 }

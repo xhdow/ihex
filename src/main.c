@@ -33,68 +33,99 @@ typedef enum {
 
 /* ------------------------------------------------------------------ 帮助 */
 
+/* 帮助文本：-h 输出它，交互式 help 页也显示它（可滚动） */
+static const char HELP_TEXT[] =
+    "usage: ihex [-o <offset>] [-n <length>] [-s <lines>] <file>\n"
+    "\n"
+    "options:\n"
+    "  -o, --offset <off>  start offset (decimal or 0xhex, default 0);\n"
+    "                      in interactive mode the cursor starts here\n"
+    "  -n, --length <len>  non-interactive: dump <len> bytes from\n"
+    "                      <offset> to stdout, then exit\n"
+    "  -s, --step <n>      up/down key moves <n> lines per press (default 1)\n"
+    "  -h, --help          show this help\n"
+    "\n"
+    "keys:\n"
+    "  up / down        move cursor by <step> lines\n"
+    "  left / right     move cursor by 1 byte\n"
+    "  page up / down   scroll one screen\n"
+    "  home / end       start / end of current line\n"
+    "  s                toggle signed / unsigned in the status bar\n"
+    "  e                toggle big / little endian\n"
+    "  v                store cursor offset into register v\n"
+    "  n / alt+n        search next / previous match (N also works)\n"
+    "  :                enter command mode (vi style, bottom-left)\n"
+    "  /                enter search command (vi style)\n"
+    "  q                quit; warns first if there are unsaved\n"
+    "                   changes (q! discards them)\n"
+    "  ctrl-c           quit immediately\n"
+    "\n"
+    "commands:\n"
+    "  goto <offset>    jump to offset:\n"
+    "                     10, 0x10   absolute (decimal / hex)\n"
+    "                     +10, -10   relative to cursor\n"
+    "                     $, &&      end of file\n"
+    "                     &v         register v\n"
+    "                     &+m, &-m   next / previous mark\n"
+    "                     &i1 &i2 &u1 &u2 &i4 &u4\n"
+    "                                jump to the integer stored at the\n"
+    "                                cursor (current byte order)\n"
+    "  /<pattern>       search forward from the cursor (ASCII is\n"
+    "                   case-insensitive); stops at end of file\n"
+    "                   (or Alt+N: start of file) and reports it;\n"
+    "                   0xFF8899 searches hex bytes, /abc searches an\n"
+    "                   ASCII string\n"
+    "  set <values>     overwrite bytes at the cursor (unsaved changes\n"
+    "                   stay highlighted until :save). The argument's\n"
+    "                   prefix picks the meaning:\n"
+    "                     x656667...  continuous hex bytes\n"
+    "                     x65 100 x85 hex / decimal mixed (0..255)\n"
+    "                     &v          fill the mark under the cursor\n"
+    "                                 with v's low byte\n"
+    "                     -s <text>   ASCII bytes of a string\n"
+    "                     -f <file>   overwrite with a file's content\n"
+    "                   names / strings with spaces need quotes:\n"
+    "                     :set -s \"hello world\"\n"
+    "                     :set -f \"my patch.bin\"\n"
+    "  save [file]      write the changes back to disk (default:\n"
+    "                   the current file, in place)\n"
+    "  export <length>  save bytes from cursor to offset_<length>.ihex\n"
+    "                   (<length> may be &v)\n"
+    "  mark <length>    highlight the region starting at the cursor\n"
+    "  unmark           remove the mark under the cursor\n"
+    "  v [value]        set register v: no arg = cursor, &i4 = integer\n"
+    "                   at cursor, otherwise a literal number\n"
+    "  utf8 <length>    decode <length> bytes after cursor as UTF-8\n"
+    "  help             show this help page (scroll with up / down)\n"
+    "  q / quit         quit (waits while changes are unsaved;\n"
+    "                   q! quits and discards them)\n";
+
 static void usage(FILE *f)
 {
-    fputs("usage: ihex [-o <offset>] [-n <length>] [-s <lines>] <file>\n"
-          "\n"
-          "options:\n"
-          "  -o, --offset <off>  start offset (decimal or 0xhex, default 0);\n"
-          "                      in interactive mode the cursor starts here\n"
-          "  -n, --length <len>  non-interactive: dump <len> bytes from\n"
-          "                      <offset> to stdout, then exit\n"
-          "  -s, --step <n>      up/down key moves <n> lines per press (default 1)\n"
-          "  -h, --help          show this help\n"
-          "\n"
-          "keys:\n"
-          "  up / down        move cursor by <step> lines\n"
-          "  left / right     move cursor by 1 byte\n"
-          "  page up / down   scroll one screen\n"
-          "  home / end       start / end of current line\n"
-          "  s                toggle signed / unsigned in the status bar\n"
-          "  e                toggle big / little endian\n"
-          "  v                store cursor offset into register v\n"
-          "  n / alt+n        search next / previous match (N also works)\n"
-          "  :                enter command mode (vi style, bottom-left)\n"
-          "  /                enter search command (vi style)\n"
-          "  q                quit; warns first if there are unsaved\n"
-          "                   changes (q! discards them)\n"
-          "  ctrl-c           quit immediately\n"
-          "\n"
-          "commands:\n"
-          "  goto <offset>    jump to offset:\n"
-          "                     10, 0x10   absolute (decimal / hex)\n"
-          "                     +10, -10   relative to cursor\n"
-          "                     $, &&      end of file\n"
-          "                     &v         register v\n"
-          "                     &+m, &-m   next / previous mark\n"
-          "                     &i1 &i2 &u1 &u2 &i4 &u4\n"
-          "                                jump to the integer stored at the\n"
-          "                                cursor (current byte order)\n"
-          "  /<pattern>       search forward from the cursor (ASCII is\n"
-          "                   case-insensitive); stops at end of file\n"
-          "                   (or Alt+N: start of file) and reports it;\n"
-          "                   0xFF8899 searches hex bytes, /abc searches an\n"
-          "                   ASCII string\n"
-          "  set <values>     overwrite bytes at the cursor (unsaved\n"
-          "                   changes stay highlighted until :save):\n"
-          "                     x656667...  continuous hex bytes\n"
-          "                     x65 100 x85 hex / decimal mixed\n"
-          "                     &v          fill the mark under the cursor\n"
-          "                                 with v's low byte\n"
-          "                     <path>      overwrite with a file's content\n"
-          "  save [file]      write the changes back to disk (default:\n"
-          "                   the current file, in place)\n"
-          "  export <length>  save bytes from cursor to offset_<length>.ihex\n"
-          "                   (<length> may be &v)\n"
-          "  mark <length>    highlight the region starting at the cursor\n"
-          "  unmark           remove the mark under the cursor\n"
-          "  v [value]        set register v: no arg = cursor, &i4 = integer\n"
-          "                   at cursor, otherwise a literal number\n"
-          "  utf8 <length>    decode <length> bytes after cursor as UTF-8\n"
-          "  help             show this help\n"
-          "  q / quit         quit (waits while changes are unsaved;\n"
-          "                   q! quits and discards them)\n",
-          f);
+    fputs(HELP_TEXT, f);
+}
+
+/* help 页的总行数（末尾换行不计作空行） */
+static int text_lines(const char *s)
+{
+    if (!s || !*s)
+        return 0;
+    int n = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\n')
+            n++;
+    }
+    if (s[strlen(s) - 1] != '\n')
+        n++;
+    return n;
+}
+
+/* help 页最多可以往下滚到的首行号（最后一行留给提示语） */
+static int help_max_top(int rows)
+{
+    int body = (rows > 1) ? rows - 1 : 0;
+    int max = text_lines(HELP_TEXT) - body;
+    return max > 0 ? max : 0;
 }
 
 /* ------------------------------------------------------------------ UTF-8 */
@@ -720,6 +751,59 @@ static void cmd_export(HexView *v, const char *arg, char *msg, size_t msgsz)
 
 /* ------------------------------------------------------------------ set / save */
 
+/* 取出下一个参数：默认以空白分隔；以 " 或 ' 开头时读到配对引号（可含空格）。
+ * 返回 1 = 取到（out 为 NUL 结尾，可能是空串），0 = 没有更多参数，-1 = 出错 */
+static int next_arg(const char **pp, char *out, size_t outsz, char *err,
+                   size_t errsz)
+{
+    const char *p = *pp;
+    while (isspace((unsigned char)*p))
+        p++;
+    if (!*p)
+        return 0;
+
+    size_t n = 0;
+    if (*p == '"' || *p == '\'') {
+        char q = *p++;
+        int closed = 0;
+        while (*p) {
+            if (*p == q) {
+                closed = 1;
+                p++;
+                break;
+            }
+            if (n + 1 >= outsz) {
+                snprintf(err, errsz, "argument too long");
+                return -1;
+            }
+            out[n++] = *p++;
+        }
+        if (!closed) {
+            snprintf(err, errsz, "unterminated quote");
+            return -1;
+        }
+        /* 引号后紧挨着的非空白字符一并并入，避免静默丢弃 */
+        while (*p && !isspace((unsigned char)*p)) {
+            if (n + 1 >= outsz) {
+                snprintf(err, errsz, "argument too long");
+                return -1;
+            }
+            out[n++] = *p++;
+        }
+    } else {
+        while (*p && !isspace((unsigned char)*p)) {
+            if (n + 1 >= outsz) {
+                snprintf(err, errsz, "argument too long");
+                return -1;
+            }
+            out[n++] = *p++;
+        }
+    }
+    out[n] = '\0';
+    *pp = p;
+    return 1;
+}
+
 /* 用文件内容从光标处覆盖（文件必须放得下剩余空间） */
 static void cmd_set_file(HexView *v, const char *path, char *msg, size_t msgsz)
 {
@@ -784,40 +868,35 @@ static void cmd_set_file(HexView *v, const char *path, char *msg, size_t msgsz)
              (unsigned long long)size, path, v->cursor);
 }
 
-/* set：从光标处开始覆盖数据，参数可以是：
- *   &v                       用 v 的低 8 位填充光标所在的 mark 区域
- *   x656667... / x65 100 x85 十六进制与十进制混排的字节值
- *   <path>                   用该文件的内容覆盖
- * 修改只写进内存，:save 之后才落到磁盘 */
+/* set：从光标处开始覆盖数据，参数的前缀决定语义：
+ *   x656667 / x65 100   字节值（连续十六进制 / 十六进制与十进制混排）
+ *   &v                  用 v 的低 8 位填充光标所在的 mark 区域
+ *   -s <text>           写入字符串的 ASCII 字节
+ *   -f <file>           用文件内容覆盖
+ * 文件名与字符串含空格时用引号包起来。修改只写进内存，:save 之后才落盘 */
 static void cmd_set(HexView *v, const char *arg, char *msg, size_t msgsz)
 {
-    while (arg && isspace((unsigned char)*arg))
-        arg++;
-    if (!arg || !*arg) {
-        snprintf(msg, msgsz, "set: need <values>, &v or <path>");
-        return;
-    }
-
     char err[192];
-
-    /* &file <path>：与直接给路径等价（兼容文档里的 :set &file 写法） */
-    if (arg[0] == '&' && !strncmp(arg, "&file", 5) &&
-        (arg[5] == '\0' || isspace((unsigned char)arg[5]))) {
-        const char *p = arg + 5;
-        while (isspace((unsigned char)*p))
-            p++;
-        if (!*p) {
-            snprintf(msg, msgsz, "set: need a file path after &file");
-            return;
-        }
-        cmd_set_file(v, p, msg, msgsz);
+    char tok[512];
+    const char *p = arg;
+    while (p && isspace((unsigned char)*p))
+        p++;
+    if (!p || !*p) {
+        snprintf(msg, msgsz,
+                 "set: usage: <values> | &v | -s <text> | -f <file>");
         return;
     }
 
     /* &v：填充光标所在的 mark 区域 */
-    if (arg[0] == '&') {
-        if ((arg[1] != 'v' && arg[1] != 'V') || arg[2] != '\0') {
-            snprintf(msg, msgsz, "set: unknown spec '%s' (only &v)", arg);
+    if (p[0] == '&') {
+        if (!strncmp(p, "&file", 5)) {
+            snprintf(msg, msgsz,
+                     "set: use '-f <file>' to overwrite with a file's "
+                     "content");
+            return;
+        }
+        if ((p[1] != 'v' && p[1] != 'V') || p[2] != '\0') {
+            snprintf(msg, msgsz, "set: unknown spec '%s' (only &v)", p);
             return;
         }
         int idx = -1;
@@ -844,27 +923,84 @@ static void cmd_set(HexView *v, const char *arg, char *msg, size_t msgsz)
         return;
     }
 
-    /* 第一个 token 像数值 -> 数值列表；否则整体当作文件路径 */
-    const char *t = arg;
-    while (*t && !isspace((unsigned char)*t))
-        t++;
-    if (token_is_value(arg, (size_t)(t - arg))) {
-        uint8_t vals[512];
-        size_t n = parse_set_values(arg, vals, sizeof(vals), err, sizeof(err));
+    /* -f <file> / -s <text>：前缀决定语义，参数可用引号包住含空格的内容 */
+    if (p[0] == '-' && (p[1] == 'f' || p[1] == 's') &&
+        (p[2] == '\0' || isspace((unsigned char)p[2]))) {
+        int from_file = (p[1] == 'f');
+        const char *rest = p + 2;
+        int r = next_arg(&rest, tok, sizeof(tok), err, sizeof(err));
+        if (r == 0) {
+            snprintf(msg, msgsz, "set: need a %s after -%c",
+                     from_file ? "file name" : "string", p[1]);
+            return;
+        }
+        if (r < 0) {
+            snprintf(msg, msgsz, "set: %s", err);
+            return;
+        }
+        while (isspace((unsigned char)*rest))
+            rest++;
+        if (*rest) {
+            snprintf(msg, msgsz,
+                     "set: unexpected text after -%c '%s' "
+                     "(quote names with spaces)",
+                     p[1], tok);
+            return;
+        }
+
+        if (from_file) {
+            cmd_set_file(v, tok, msg, msgsz);
+            return;
+        }
+        size_t n = strlen(tok);
         if (n == 0) {
+            snprintf(msg, msgsz, "set: empty string");
+            return;
+        }
+        if (!hv_write(v, v->cursor, (const uint8_t *)tok, n, err,
+                      sizeof(err))) {
             snprintf(msg, msgsz, "set: %s", err);
             return;
         }
-        if (!hv_write(v, v->cursor, vals, n, err, sizeof(err))) {
-            snprintf(msg, msgsz, "set: %s", err);
-            return;
-        }
-        snprintf(msg, msgsz, "set %zu bytes at 0x%08" PRIX64 " (unsaved)", n,
+        snprintf(msg, msgsz,
+                 "set %zu bytes of string at 0x%08" PRIX64 " (unsaved)", n,
                  v->cursor);
         return;
     }
 
-    cmd_set_file(v, arg, msg, msgsz);
+    /* 其它以 - 开头的参数：明确报错，避免被当成路径 */
+    if (p[0] == '-') {
+        snprintf(msg, msgsz,
+                 "set: unknown option '%s' (use -s <text>, -f <file> or "
+                 "values like x656667)",
+                 p);
+        return;
+    }
+
+    /* 数值列表：x656667 / x65 100 x85 / 100 */
+    const char *t = p;
+    while (*t && !isspace((unsigned char)*t))
+        t++;
+    if (!token_is_value(p, (size_t)(t - p))) {
+        snprintf(msg, msgsz,
+                 "set: bad argument '%s' (use values like x656667, "
+                 "-s <text>, -f <file> or &v)",
+                 p);
+        return;
+    }
+
+    uint8_t vals[512];
+    size_t n = parse_set_values(p, vals, sizeof(vals), err, sizeof(err));
+    if (n == 0) {
+        snprintf(msg, msgsz, "set: %s", err);
+        return;
+    }
+    if (!hv_write(v, v->cursor, vals, n, err, sizeof(err))) {
+        snprintf(msg, msgsz, "set: %s", err);
+        return;
+    }
+    snprintf(msg, msgsz, "set %zu bytes at 0x%08" PRIX64 " (unsaved)", n,
+             v->cursor);
 }
 
 /* save [file]：把未保存的修改写回磁盘，默认写回当前文件（原地修改）；
@@ -1073,9 +1209,9 @@ static void exec_command(HexView *v, const char *line, char *msg, size_t msgsz,
 
     if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) {
         snprintf(msg, msgsz,
-                 "set <vals>/&v/<file> | save [file] | export <n> | "
+                 "set <vals>/&v/-s/-f | save [file] | export <n> | "
                  "goto <off> | /<pat> | mark <n> | unmark | v [val] | "
-                 "utf8 <n> | q");
+                 "utf8 <n> | help | q");
         return;
     }
 
@@ -1329,6 +1465,8 @@ int main(int argc, char **argv)
     cmdbuf[0] = '\0';
     msg[0] = '\0';
     int quit = 0;
+    int help_mode = 0; /* help 独占一页，覆盖常规视图 */
+    int help_top = 0;  /* help 页首个可见行号 */
 
     while (!quit) {
         int r = 0, c = 0;
@@ -1340,7 +1478,13 @@ int main(int argc, char **argv)
         }
 
         sb_clear(&sb);
-        hv_render(&hv, &sb, mode == MODE_COMMAND, cmdbuf, msg);
+        if (help_mode) {
+            hv_render_text(&hv, &sb, HELP_TEXT, help_top,
+                           " help page   any key closes   up/down/pgup/pgdn "
+                           "scroll");
+        } else {
+            hv_render(&hv, &sb, mode == MODE_COMMAND, cmdbuf, msg);
+        }
         term_write(sb.data, sb.len);
 
         int ch = 0;
@@ -1349,6 +1493,41 @@ int main(int argc, char **argv)
         if (k == KEY_NONE)
             break; /* 输入流不可用或已关闭（EOF） */
         msg[0] = '\0'; /* 每次按键后清除提示信息 */
+
+        /* help 页：方向键滚动，其余按键关闭（Ctrl-C 直接退出） */
+        if (help_mode) {
+            switch (k) {
+            case KEY_UP:
+                help_top--;
+                break;
+            case KEY_DOWN:
+                help_top++;
+                break;
+            case KEY_PGUP:
+                help_top -= rows > 0 ? rows : 1;
+                break;
+            case KEY_PGDN:
+                help_top += rows > 0 ? rows : 1;
+                break;
+            case KEY_HOME:
+                help_top = 0;
+                break;
+            case KEY_END:
+                help_top = help_max_top(rows);
+                break;
+            case KEY_CTRL_C:
+                quit = 1;
+                break;
+            default:
+                help_mode = 0;
+                break;
+            }
+            if (help_top < 0)
+                help_top = 0;
+            if (help_top > help_max_top(rows))
+                help_top = help_max_top(rows);
+            continue;
+        }
 
         if (mode == MODE_NORMAL) {
             switch (k) {
@@ -1421,11 +1600,26 @@ int main(int argc, char **argv)
             }
         } else { /* MODE_COMMAND */
             switch (k) {
-            case KEY_ENTER:
-                exec_command(&hv, cmdbuf, msg, sizeof(msg), &quit);
+            case KEY_ENTER: {
+                /* :help / :? 打开独立帮助页；其余指令走 exec_command */
+                char hbuf[MAX_CMDBUF];
+                snprintf(hbuf, sizeof(hbuf), "%s", cmdbuf);
+                size_t hn = strlen(hbuf);
+                while (hn > 0 && isspace((unsigned char)hbuf[hn - 1]))
+                    hbuf[--hn] = '\0';
+                const char *hp = hbuf;
+                while (isspace((unsigned char)*hp))
+                    hp++;
+                if (!strcmp(hp, "help") || !strcmp(hp, "?")) {
+                    help_mode = 1;
+                    help_top = 0;
+                } else {
+                    exec_command(&hv, cmdbuf, msg, sizeof(msg), &quit);
+                }
                 mode = MODE_NORMAL;
                 cmdbuf[0] = '\0';
                 break;
+            }
             case KEY_ESC:
                 mode = MODE_NORMAL;
                 cmdbuf[0] = '\0';

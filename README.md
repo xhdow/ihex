@@ -16,9 +16,11 @@ bytes in place and write them back, or export them to a file.
 
 - **Lazy batch loading** — never reads the whole file; a 64 KiB block cache feeds the visible screen only.
 - **Classic hex + ASCII view** with reverse-video cursor, green background for marked regions and
-  **yellow background for unsaved changes**.
-- **In-place editing** — `:set` overwrites bytes at the cursor (literal values, the `v` register or a whole
-  file); the changes stay in memory, highlighted until `:save` writes them back.
+  **yellow background with black text for unsaved changes** (high contrast).
+- **In-place editing** — `:set` overwrites bytes at the cursor; the argument's **prefix** picks the meaning
+  (byte values, `&v` register fill, `-s` string, `-f` file); the changes stay in memory, highlighted until
+  `:save` writes them back.
+- **Dedicated help page** — `:help` / `:?` opens a full-screen, scrollable help page (any key closes it).
 - **Vi-style command line** at the bottom-left (`:` to enter, `Esc` to cancel).
 - **Flexible jumps** — absolute, relative, end-of-file, marks, register, or the integer stored at the cursor.
 - **Search** — ASCII strings (case-insensitive) or raw hex bytes; stops at end of file / start of file with a notice, and `n` / `Alt+n` repeat.
@@ -104,31 +106,41 @@ Enter command mode with `:`, type a command, press `Enter` to run it, `Esc` to c
 | --- | --- |
 | `goto <offset>` | Jump to an offset (see [goto syntax](#goto-syntax)) |
 | `/<pattern>` | Search forward; alias: `search <pattern>`, `find <pattern>` |
-| `set <values>` | Overwrite data at the cursor (see [set syntax](#set-syntax)); stays highlighted until saved |
+| `set <arg>` | Overwrite data at the cursor; the argument's prefix picks the meaning (see [set syntax](#set-syntax)); stays highlighted until saved |
 | `save [file]` | Write the changes back to disk; by default into the current file, otherwise save the whole file elsewhere |
 | `export <length>` | Export `length` bytes from the cursor to `offset_<length>.ihex` |
 | `mark <length>` | Highlight the `length` bytes starting at the cursor |
 | `unmark` | Remove the mark containing the cursor |
 | `v [value]` | Set register `v`: no argument = cursor, `&i4` = integer at cursor, otherwise a literal |
 | `utf8 <length>` | Decode `length` bytes after the cursor as UTF-8 |
-| `help`, `?` | Show the command summary |
+| `help`, `?` | Open the full-screen help page (arrow / page keys scroll, any key closes) |
 | `q`, `quit` | Quit; warns first when there are unsaved changes, `q!` discards them |
 
 ### set syntax
 
 `set` overwrites data starting at the **cursor**; it never grows the file. The changes are kept in memory and
-rendered with a **yellow background** until `:save` writes them back (the header then shows `modified=N`).
+rendered with a **yellow background and black text** until `:save` writes them back (the header then shows
+`modified=N`).
+
+The argument's **prefix** picks the meaning; without a prefix it is parsed as byte values:
 
 | Input | Meaning |
 | --- | --- |
 | `:set x656667` | Continuous hex bytes `65 66 67` (an odd digit count gets a leading `0`: `x656` → `06 56`) |
 | `:set x65 x66 x67 100 x85 77` | Hex and decimal mixed; each value must be in `0..255` |
 | `:set &v` | Fill the mark under the cursor with the **low byte** of `v` (the cursor must be inside a mark) |
-| `:set <path>` | Overwrite with the content of `<path>`; if it does not fit in the remaining space the command fails and nothing is modified |
-| `:set &file <path>` | Same as `:set <path>` |
+| `:set -s abcdef` | Write the bytes of the string itself (ASCII / UTF-8 as typed) |
+| `:set -f <file>` | Overwrite with the content of `<file>`; if it does not fit in the remaining space the command fails and nothing is modified |
 
-The first token decides the mode: if it looks like a value the argument is parsed as a value list,
-otherwise the whole argument is treated as a file path.
+**Names and strings that contain spaces must be quoted** (`"` or `'`):
+
+```text
+:set -s "hello world"
+:set -f 'my patch.bin'
+```
+
+Extra text after a prefixed argument is rejected instead of being silently dropped, and an unknown
+`-xxx` prefix reports the usage instead of being mistaken for a file path.
 
 ### save
 
@@ -204,12 +216,14 @@ Fields that do not fit because the file ends under the cursor are shown as `--`.
 :unmark               clear the highlight under the cursor
 :v 16                 remember 16 bytes
 :export &v            export them to offset_16.ihex
-:set x414243          write 41 42 43 at the cursor (yellow highlight)
+:set x414243          write 41 42 43 at the cursor (yellow/black highlight)
 :set x65 100 x85 77   hex and decimal mixed
 :set &v               fill the mark under the cursor with v's low byte
-:set patch.bin        overwrite from the cursor with patch.bin's content
+:set -s "hello world" write a string (quote values with spaces)
+:set -f patch.bin     overwrite from the cursor with patch.bin's content
 :save                 write the changes back into the current file
 :save backup.bin      save the whole file elsewhere, keep the original dirty
+:help                 open the full-screen help page
 ```
 
 ## How it works

@@ -132,4 +132,9 @@ int hv_str_width(const char *s);
 /* 渲染一帧到 sb（含 ANSI 控制序列） */
 void hv_render(HexView *v, SB *sb, int cmd_mode, const char *cmd, const char *msg);
 
+/* 渲染一页纯文本（help 用）：从 text 的第 first_line 行开始，
+ * 每行按显示宽度裁剪到 cols；footer 非 NULL 时独占最后一行 */
+void hv_render_text(HexView *v, SB *sb, const char *text, int first_line,
+                    const char *footer);
+
 #endif /* IHEX_HEXVIEW_H */
