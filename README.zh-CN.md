@@ -105,7 +105,7 @@ ihex -o 4096 -n 0x100 data.bin | less    # 长度也可以用十六进制
 | `mark <length>` | 高亮从光标开始的 `length` 字节 |
 | `unmark` | 清除包含光标的 mark |
 | `v [value]` | 写暂存器 `v`：不带参数 = 光标位置，`&i4` = 光标处整数，否则为字面数值 |
-| `utf8 <length>` | 把光标后 `length` 字节解码为 UTF-8 |
+| `utf8 <length>` | 把光标后 `length` 字节解码为 UTF-8；非法字节与控制字符显示为 `\xNN` |
 | `help`、`?` | 打开独立帮助页：`↑` `↓` `PgUp` `PgDn` `Home` `End` 滚动，`Esc` / `Enter` / `q` 关闭 |
 | `q`、`quit` | 退出；有未保存修改时先提示一次，`q!` 丢弃修改直接退出 |
 

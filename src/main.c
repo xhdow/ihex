@@ -96,7 +96,8 @@ static const char HELP_TEXT[] =
     "  unmark           remove the mark under the cursor\n"
     "  v [value]        set register v: no arg = cursor, &i4 = integer\n"
     "                   at cursor, otherwise a literal number\n"
-    "  utf8 <length>    decode <length> bytes after cursor as UTF-8\n"
+    "  utf8 <length>    decode <length> bytes after cursor as UTF-8;\n"
+    "                   invalid / control bytes print as \\xNN\n"
     "  help             show this help page (scroll with up / down)\n"
     "  q / quit         quit (waits while changes are unsaved;\n"
     "                   q! quits and discards them)\n";
@@ -1072,14 +1073,10 @@ static void cmd_utf8(HexView *v, const char *arg, char *msg, size_t msgsz)
         len = MAX_UTF8_LEN;
 
     char text[400];
-    char cps[240];
-    size_t tn = 0, cn = 0;
+    size_t tn = 0;
     int invalid = 0;
-    int nonascii = 0; /* 非 ASCII 字符数 */
-    int listed = 0;   /* 已列入码点列表的字符数 */
     int truncated = 0;
     text[0] = '\0';
-    cps[0] = '\0';
 
     uint64_t i = 0;
     while (i < len) {
@@ -1095,43 +1092,33 @@ static void cmd_utf8(HexView *v, const char *arg, char *msg, size_t msgsz)
 
         uint32_t cp = 0;
         int used = utf8_decode(bb, avail, &cp);
-        if (used == 0 || used > avail) {
-            cp = 0xFFFDu;
-            used = 1;
+        int bad = (used == 0 || used > avail);
+        if (bad) {
+            used = 1; /* 每次至少前进 1 字节，避免卡死在同一个坏字节上 */
             invalid++;
         }
         i += (uint64_t)used;
 
-        if (tn < sizeof(text) - 8) {
-            char enc[4];
-            size_t en = utf8_encode(cp, enc);
-            if (tn + en < sizeof(text)) {
-                memcpy(text + tn, enc, en);
-                tn += en;
-                text[tn] = '\0';
-            }
+        /* 引号里的文本：正常字符原样显示，非法字节与 ASCII 控制字符写成
+         * \xNN（十六进制大写，与 hex 视图一致）。控制字符（换行、ESC、
+         * NUL…）原样混进提示行会打乱整帧画面，NUL 还会截断提示消息 */
+        char piece[8];
+        size_t pn;
+        if (bad)
+            pn = (size_t)snprintf(piece, sizeof(piece), "\\x%02X", bb[0]);
+        else if (cp < 0x20u || cp == 0x7Fu)
+            pn = (size_t)snprintf(piece, sizeof(piece), "\\x%02X",
+                                  (unsigned)cp);
+        else
+            pn = utf8_encode(cp, piece);
+
+        if (tn + pn < sizeof(text)) {
+            memcpy(text + tn, piece, pn);
+            tn += pn;
+            text[tn] = '\0';
         } else {
             truncated = 1;
         }
-
-        /* 码点列表只收录非 ASCII 字符：ASCII 字符从文本本身就能看出，
-         * 全部列出只会把提示行占满（纯 ASCII 文本因此不再附带码点列表） */
-        if (cp > 0x7Fu) {
-            nonascii++;
-            if (listed < 10 && cn < sizeof(cps) - 16) {
-                int w = snprintf(cps + cn, sizeof(cps) - cn, " U+%04" PRIX32,
-                                 cp);
-                if (w > 0)
-                    cn += (size_t)w;
-                listed++;
-            }
-        }
-    }
-
-    /* 非 ASCII 字符超出列表上限时用 ... 表示还有更多 */
-    if (nonascii > listed && cn + 5 < sizeof(cps)) {
-        memcpy(cps + cn, " ...", 5);
-        cn += 4;
     }
 
     char extra[64];
@@ -1142,7 +1129,7 @@ static void cmd_utf8(HexView *v, const char *arg, char *msg, size_t msgsz)
     if (truncated && e < sizeof(extra))
         snprintf(extra + e, sizeof(extra) - e, "  ...");
 
-    snprintf(msg, msgsz, "utf8[%" PRIu64 "]: \"%s\"%s%s", len, text, cps, extra);
+    snprintf(msg, msgsz, "utf8[%" PRIu64 "]: \"%s\"%s", len, text, extra);
 }
 
 /* 写暂存器 v 并生成提示信息 */

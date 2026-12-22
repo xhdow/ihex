@@ -112,7 +112,7 @@ Enter command mode with `:`, type a command, press `Enter` to run it, `Esc` to c
 | `mark <length>` | Highlight the `length` bytes starting at the cursor |
 | `unmark` | Remove the mark containing the cursor |
 | `v [value]` | Set register `v`: no argument = cursor, `&i4` = integer at cursor, otherwise a literal |
-| `utf8 <length>` | Decode `length` bytes after the cursor as UTF-8 |
+| `utf8 <length>` | Decode `length` bytes after the cursor as UTF-8; invalid and control bytes are shown as `\xNN` |
 | `help`, `?` | Open the full-screen help page (`↑` `↓` `PgUp` `PgDn` `Home` `End` scroll, `Esc` / `Enter` / `q` closes) |
 | `q`, `quit` | Quit; warns first when there are unsaved changes, `q!` discards them |
 
