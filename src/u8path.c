@@ -135,7 +135,23 @@ FILE *u8path_fopen(const char *path, const char *mode)
 
 char *u8path_fullpath(const char *path, char *buf, size_t sz)
 {
-    return realpath(path, buf);
+    if (!path || !buf || sz == 0)
+        return NULL;
+
+    /* realpath(path, NULL) 由 POSIX.1-2008 提供：返回 malloc 的绝对路径。
+     * 不直接用 realpath(path, buf) —— 它最多写 PATH_MAX 字节，不看 sz，
+     * 调用方给的缓冲区比 PATH_MAX 小时会越界 */
+    char *abs = realpath(path, NULL);
+    if (!abs)
+        return NULL;
+    size_t n = strlen(abs);
+    if (n >= sz) { /* 放不下：与 Windows 分支一致，按失败处理 */
+        free(abs);
+        return NULL;
+    }
+    memcpy(buf, abs, n + 1);
+    free(abs);
+    return buf;
 }
 
 #endif
