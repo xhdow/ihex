@@ -12,6 +12,7 @@
 #include "hexview.h"
 #include "sb.h"
 #include "term.h"
+#include "u8path.h"
 
 /* 64 位文件定位（读取 :set <path> 的源文件用） */
 #ifdef _WIN32
@@ -807,7 +808,7 @@ static int next_arg(const char **pp, char *out, size_t outsz, char *err,
 /* 用文件内容从光标处覆盖（文件必须放得下剩余空间） */
 static void cmd_set_file(HexView *v, const char *path, char *msg, size_t msgsz)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = u8path_fopen(path, "rb");
     if (!f) {
         snprintf(msg, msgsz, "set: cannot open %s", path);
         return;
@@ -1362,6 +1363,11 @@ static void dump_range(HexView *v, uint64_t offset, uint64_t length, FILE *out)
 
 int main(int argc, char **argv)
 {
+    /* Windows 的 argv 是系统 ANSI 代码页编码，先统一成 UTF-8（含中文文件名）；
+     * 输出代码页也切到 UTF-8，之后打印的路径才不会乱码 */
+    u8path_argv(argc, argv);
+    term_output_utf8();
+
     int step = 1;
     const char *path = NULL;
     uint64_t start_offset = 0;

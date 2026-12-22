@@ -30,6 +30,10 @@ typedef enum {
 void term_init(void);
 void term_shutdown(void);
 
+/* 把控制台输出代码页切到 UTF-8（POSIX 下为空操作），保证带路径的错误信息
+ * 也能正确显示中文；原代码页在退出时还原。可在 term_init 之前调用。 */
+void term_output_utf8(void);
+
 /* 获取当前终端可见区域尺寸 */
 void term_get_size(int *rows, int *cols);
 

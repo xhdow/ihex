@@ -1,6 +1,7 @@
 #include "term.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -16,6 +17,33 @@ static DWORD g_old_in_mode = 0;
 static DWORD g_old_out_mode = 0;
 static int g_have_in = 0;
 static int g_have_out = 0;
+static UINT g_old_out_cp = 0;
+static int g_cp_saved = 0;
+
+/* 还原启动时保存的输出代码页（可能被重复调用，第二次起是空操作） */
+static void restore_out_cp(void)
+{
+    if (g_cp_saved) {
+        g_cp_saved = 0;
+        SetConsoleOutputCP(g_old_out_cp);
+    }
+}
+
+/* 把控制台输出代码页切成 UTF-8：程序写出的都是 UTF-8 字节（含中文文件名），
+ * 必须在打印任何带路径的错误信息之前调用。原代码页保存一次，
+ * 由 term_shutdown() 或进程退出（atexit）时还原。 */
+void term_output_utf8(void)
+{
+    if (g_cp_saved)
+        return;
+    UINT cp = GetConsoleOutputCP();
+    if (cp == 0)
+        return; /* 没有控制台，无所谓代码页 */
+    g_old_out_cp = cp;
+    g_cp_saved = 1;
+    atexit(restore_out_cp);
+    SetConsoleOutputCP(CP_UTF8);
+}
 
 void term_init(void)
 {
@@ -35,7 +63,7 @@ void term_init(void)
         g_have_out = 1;
         SetConsoleMode(g_out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     }
-    SetConsoleOutputCP(CP_UTF8);
+    term_output_utf8();
 }
 
 void term_shutdown(void)
@@ -48,7 +76,7 @@ void term_shutdown(void)
         DWORD written;
         WriteFile(g_out, "\x1b[?25h", 6, &written, NULL);
     }
-    SetConsoleOutputCP(GetOEMCP());
+    restore_out_cp();
 }
 
 void term_get_size(int *rows, int *cols)
@@ -165,6 +193,11 @@ void term_write(const char *data, size_t len)
 
 static struct termios g_old_tio;
 static int g_have_tio = 0;
+
+void term_output_utf8(void)
+{
+    /* POSIX：文件名字节原样就是 UTF-8，无需转换 */
+}
 
 void term_init(void)
 {

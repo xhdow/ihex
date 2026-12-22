@@ -10,6 +10,8 @@
 
 #include "hexview.h"
 
+#include "u8path.h"
+
 #include <ctype.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -73,7 +75,7 @@ int hv_open(HexView *v, const char *path, int step)
 {
     memset(v, 0, sizeof(*v));
 
-    v->fp = fopen(path, "rb");
+    v->fp = u8path_fopen(path, "rb");
     if (!v->fp)
         return -1;
 
@@ -293,20 +295,20 @@ int hv_same_file(const HexView *v, const char *path)
         return 1;
 
     char a[4096], b[4096];
+    if (!u8path_fullpath(path, a, sizeof(a)) ||
+        !u8path_fullpath(v->path, b, sizeof(b)))
+        return 0;
 #ifdef _WIN32
-    if (_fullpath(a, path, sizeof(a)) && _fullpath(b, v->path, sizeof(b)))
-        return _stricmp(a, b) == 0;
+    return _stricmp(a, b) == 0;
 #else
-    if (realpath(path, a) && realpath(v->path, b))
-        return strcmp(a, b) == 0;
+    return strcmp(a, b) == 0;
 #endif
-    return 0;
 }
 
 /* 把修改写回磁盘 */
 static int save_in_place(HexView *v, char *err, size_t errsz)
 {
-    FILE *f = fopen(v->path, "r+b");
+    FILE *f = u8path_fopen(v->path, "r+b");
     if (!f) {
         snprintf(err, errsz, "cannot open %s for writing", v->path);
         return 0;
@@ -341,7 +343,7 @@ static int save_in_place(HexView *v, char *err, size_t errsz)
 /* 另存为：整文件流式复制，修改区间用新数据顶替（原文件的修改保留） */
 static int save_copy(HexView *v, const char *path, char *err, size_t errsz)
 {
-    FILE *out = fopen(path, "wb");
+    FILE *out = u8path_fopen(path, "wb");
     if (!out) {
         snprintf(err, errsz, "cannot create %s", path);
         return 0;

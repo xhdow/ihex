@@ -9,6 +9,7 @@ add_executable(ihex
     src/sb.c
     src/term.c
     src/hexview.c
+    src/u8path.c
 )
 
 target_include_directories(ihex PRIVATE src)
@@ -21,6 +22,8 @@ endif()
 
 if(WIN32)
     target_compile_definitions(ihex PRIVATE WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    # CommandLineToArgvW（u8path 用宽字符命令行还原 UTF-8 文件名）
+    target_link_libraries(ihex PRIVATE shell32)
 endif()
 
 option(IHEX_BUILD_TESTS "Build unit tests (ihex_test)" OFF)
@@ -31,6 +34,7 @@ if(IHEX_BUILD_TESTS)
         src/sb.c
         src/term.c
         src/hexview.c
+        src/u8path.c
     )
     target_include_directories(ihex_test PRIVATE src)
     if(MSVC)
@@ -40,6 +44,7 @@ if(IHEX_BUILD_TESTS)
     endif()
     if(WIN32)
         target_compile_definitions(ihex_test PRIVATE WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+        target_link_libraries(ihex_test PRIVATE shell32)
     endif()
     add_test(NAME ihex_test COMMAND ihex_test)
 
